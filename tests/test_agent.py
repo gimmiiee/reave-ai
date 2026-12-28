@@ -1,0 +1,557 @@
+from __future__ import annotations
+
+import asyncio
+import contextlib
+
+import pytest
+
+from app.agent import (
+    STATE_ENDED,
+    STATE_LISTENING,
+    STATE_SPEAKING,
+    STATE_THINKING,
+    TURN_ERROR_TEXT,
+    CallSession,
+)
+from app.audio import FRAME_BYTES, AudioBridge
+from app.brain import BrainError
+from app.tts import TTSError
+from conftest import feed_audio, make_settings, silence_pcm, tone_pcm, wait_until
+
+GREETING_TEXT = "JARVIS here, sir. How may I help?"
+TAG_GREETING = 1
+TAG_ACK = 2
+TAG_FILLER = 3
+TAG_REPLY = 4
+TAG_APOLOGY = 5
+TAG_REPLY_2 = 6
+TAG_OTHER = 7
+
+ACK_TEXT = "Yes, sir."
+FILLER_TEXT = "One moment, sir."
+
+FAST_VAD = {
+    "VAD_SILENCE_MS": "100",
+    "VAD_MIN_SPEECH_MS": "100",
+    "VAD_MIN_THRESHOLD_DB": "-46",
+}
+
+
+def clip(tag: int, seconds: float) -> bytes:
+    return bytes([tag, 0]) * int(seconds * 16000)
+
+
+class FakePhrases:
+    def __init__(self, ack: bytes | None = None, filler: bytes | None = None) -> None:
+        self._clips = {}
+        if ack is not None:
+            self._clips["ack"] = ack
+        if filler is not None:
+            self._clips["filler"] = filler
+
+    def get(self, name: str) -> bytes | None:
+        return self._clips.get(name)
+
+
+class FakeTTS:
+    def __init__(self, seconds: float = 0.3, tags: dict | None = None, delay: float = 0.0, fail_texts=()) -> None:
+        self.seconds = seconds
+        self.tags = tags or {}
+        self.delay = delay
+        self.fail_texts = set(fail_texts)
+        self.calls: list[str] = []
+
+    async def synthesize(self, text: str) -> bytes:
+        self.calls.append(text)
+        if self.delay:
+            await asyncio.sleep(self.delay)
+        if text in self.fail_texts:
+            raise TTSError("Fish Audio returned HTTP 500")
+        return clip(self.tags.get(text, TAG_OTHER), self.seconds)
+
+
+class FakeBrain:
+    def __init__(
+        self,
+        transcripts: list[str] | None = None,
+        replies: list[str] | None = None,
+        reply_delay: float = 0.0,
+        reply_error: Exception | None = None,
+        transcribe_error: Exception | None = None,
+    ) -> None:
+        self.transcripts = list(transcripts or [])
+        self.replies = list(replies or [])
+        self.reply_delay = reply_delay
+        self.reply_error = reply_error
+        self.transcribe_error = transcribe_error
+        self.transcribe_calls: list[bytes] = []
+        self.reply_calls: list[tuple[list[dict], str]] = []
+
+    async def transcribe(self, pcm: bytes) -> str:
+        self.transcribe_calls.append(pcm)
+        if self.transcribe_error is not None:
+            raise self.transcribe_error
+        return self.transcripts.pop(0) if self.transcripts else "hello"
+
+    async def reply(self, history: list[dict], text: str) -> str:
+        self.reply_calls.append(([dict(item) for item in history], text))
+        if self.reply_delay:
+            await asyncio.sleep(self.reply_delay)
+        if self.reply_error is not None:
+            raise self.reply_error
+        return self.replies.pop(0) if self.replies else "Reply, sir."
+
+
+class Harness:
+    """Runs a CallSession with a simulated caller (RX) and speaker (TX)."""
+
+    FRAME_INTERVAL = 0.004
+
+    def __init__(self, settings, brain, tts, phrases=None, *, direction="inbound", initial_message="", clock=None) -> None:
+        self.brain = brain
+        self.tts = tts
+        self.bridge = AudioBridge()
+        self.runs: list[list[int]] = []
+        self.hangups = 0
+        self.session = CallSession(
+            settings=settings,
+            brain=brain,
+            tts=tts,
+            phrases=phrases if phrases is not None else FakePhrases(),
+            bridge=self.bridge,
+            direction=direction,
+            initial_message=initial_message,
+            on_hangup=self._on_hangup,
+            frame_interval=self.FRAME_INTERVAL,
+            clock=clock,
+        )
+        self.task: asyncio.Task | None = None
+        self._speaker: asyncio.Task | None = None
+
+    def _on_hangup(self) -> None:
+        self.hangups += 1
+
+    async def _speak_loop(self) -> None:
+        while True:
+            data = self.bridge.pull_tx(FRAME_BYTES)
+            if any(data):
+                tag = data[0]
+                if self.runs and self.runs[-1][0] == tag:
+                    self.runs[-1][1] += 1
+                else:
+                    self.runs.append([tag, 1])
+            await asyncio.sleep(self.FRAME_INTERVAL)
+
+    async def start(self) -> None:
+        self.task = asyncio.create_task(self.session.run())
+        self._speaker = asyncio.create_task(self._speak_loop())
+
+    def tags(self) -> list[int]:
+        return [run[0] for run in self.runs]
+
+    def frames_played(self, tag: int) -> int:
+        return sum(count for run_tag, count in self.runs if run_tag == tag)
+
+    async def wait_listening(self, timeout: float = 4.0) -> bool:
+        return await wait_until(lambda: self.session.state == STATE_LISTENING, timeout)
+
+    async def say(self, text_pcm: bytes, silence_seconds: float = 0.16) -> None:
+        await feed_audio(self.bridge, text_pcm + silence_pcm(silence_seconds), self.FRAME_INTERVAL)
+
+    async def stop(self) -> None:
+        self.session.request_stop()
+        if self.task is not None:
+            with contextlib.suppress(asyncio.TimeoutError, asyncio.CancelledError):
+                await asyncio.wait_for(self.task, 3.0)
+        if self._speaker is not None:
+            self._speaker.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await self._speaker
+
+
+def speech(seconds: float = 0.3) -> bytes:
+    return tone_pcm(seconds, freq=300, amplitude=8000)
+
+
+def fast_settings(**overrides):
+    data = dict(FAST_VAD)
+    data.setdefault("ACK_ENABLED", "false")
+    data.update(overrides)
+    return make_settings(**data)
+
+
+# --------------------------------------------------------------------------- tests
+async def test_greeting_then_one_exchange():
+    settings = fast_settings()
+    tts = FakeTTS(seconds=0.3, tags={GREETING_TEXT: TAG_GREETING, "It is clear and cool, sir.": TAG_REPLY})
+    brain = FakeBrain(transcripts=["what is the weather"], replies=["It is clear and cool, sir."])
+    h = Harness(settings, brain, tts)
+    await h.start()
+
+    assert await h.wait_listening()
+    assert tts.calls == [GREETING_TEXT]
+    assert h.tags() == [TAG_GREETING]
+
+    await h.say(speech(0.3))
+    assert await wait_until(lambda: TAG_REPLY in h.tags(), 4.0)
+    assert await h.wait_listening()
+
+    assert tts.calls == [GREETING_TEXT, "It is clear and cool, sir."]
+    assert len(brain.transcribe_calls) == 1
+    assert len(brain.transcribe_calls[0]) >= int(0.3 * 32000)
+    assert brain.reply_calls == [([], "what is the weather")]
+    assert h.session.history == [
+        {"role": "user", "content": "what is the weather"},
+        {"role": "assistant", "content": "It is clear and cool, sir."},
+    ]
+    assert h.session.transcript == [("what is the weather", "It is clear and cool, sir.")]
+    assert h.tags() == [TAG_GREETING, TAG_REPLY]
+    await h.stop()
+    assert h.session.state == STATE_ENDED
+
+
+async def test_second_turn_receives_history():
+    settings = fast_settings()
+    tts = FakeTTS(seconds=0.25, tags={GREETING_TEXT: TAG_GREETING, "First answer.": TAG_REPLY, "Second answer.": TAG_REPLY_2})
+    brain = FakeBrain(transcripts=["first question", "second question"], replies=["First answer.", "Second answer."])
+    h = Harness(settings, brain, tts)
+    await h.start()
+    assert await h.wait_listening()
+
+    await h.say(speech(0.3))
+    assert await wait_until(lambda: TAG_REPLY in h.tags(), 4.0)
+    assert await h.wait_listening()
+
+    await h.say(speech(0.3))
+    assert await wait_until(lambda: TAG_REPLY_2 in h.tags(), 4.0)
+
+    assert len(brain.reply_calls) == 2
+    history_for_second, text_for_second = brain.reply_calls[1]
+    assert text_for_second == "second question"
+    assert history_for_second == [
+        {"role": "user", "content": "first question"},
+        {"role": "assistant", "content": "First answer."},
+    ]
+    assert h.tags() == [TAG_GREETING, TAG_REPLY, TAG_REPLY_2]
+    await h.stop()
+
+
+async def test_history_is_trimmed_to_max_messages():
+    settings = fast_settings(MAX_HISTORY_MESSAGES="2")
+    tts = FakeTTS(seconds=0.2, tags={GREETING_TEXT: TAG_GREETING, "A1": TAG_REPLY, "A2": TAG_REPLY_2})
+    brain = FakeBrain(transcripts=["Q1", "Q2"], replies=["A1", "A2"])
+    h = Harness(settings, brain, tts)
+    await h.start()
+    assert await h.wait_listening()
+    await h.say(speech(0.3))
+    assert await wait_until(lambda: TAG_REPLY in h.tags(), 4.0)
+    assert await h.wait_listening()
+    await h.say(speech(0.3))
+    assert await wait_until(lambda: TAG_REPLY_2 in h.tags(), 4.0)
+    assert await h.wait_listening()
+    assert h.session.history == [{"role": "user", "content": "Q2"}, {"role": "assistant", "content": "A2"}]
+    await h.stop()
+
+
+async def test_slow_reply_plays_ack_then_filler_then_reply():
+    settings = fast_settings(ACK_ENABLED="true", ACK_DELAY_MS="60", FILLER_DELAY_MS="200")
+    phrases = FakePhrases(ack=clip(TAG_ACK, 0.3), filler=clip(TAG_FILLER, 0.3))
+    tts = FakeTTS(seconds=0.3, tags={GREETING_TEXT: TAG_GREETING, "Slow but sure, sir.": TAG_REPLY})
+    brain = FakeBrain(transcripts=["think hard"], replies=["Slow but sure, sir."], reply_delay=0.45)
+    h = Harness(settings, brain, tts, phrases)
+    await h.start()
+    assert await h.wait_listening()
+    # Drain the greeting from the recording so only the turn's audio is inspected.
+    assert await wait_until(lambda: h.frames_played(TAG_GREETING) >= 14, 3.0)
+    h.runs.clear()
+
+    await h.say(speech(0.3))
+    assert await wait_until(lambda: TAG_REPLY in h.tags(), 5.0)
+    assert h.tags() == [TAG_ACK, TAG_FILLER, TAG_REPLY]
+    assert "Yes, sir." not in tts.calls and "One moment, sir." not in tts.calls  # fillers come from the cache
+    assert tts.calls == [GREETING_TEXT, "Slow but sure, sir."]
+    await h.stop()
+
+
+async def test_fast_reply_skips_fillers():
+    settings = fast_settings(ACK_ENABLED="true", ACK_DELAY_MS="120", FILLER_DELAY_MS="300")
+    phrases = FakePhrases(ack=clip(TAG_ACK, 0.3), filler=clip(TAG_FILLER, 0.3))
+    tts = FakeTTS(seconds=0.3, tags={GREETING_TEXT: TAG_GREETING, "Quick as a flash, sir.": TAG_REPLY})
+    brain = FakeBrain(transcripts=["quick one"], replies=["Quick as a flash, sir."])
+    h = Harness(settings, brain, tts, phrases)
+    await h.start()
+    assert await h.wait_listening()
+    assert await wait_until(lambda: h.frames_played(TAG_GREETING) >= 14, 3.0)
+    h.runs.clear()
+
+    await h.say(speech(0.3))
+    assert await wait_until(lambda: TAG_REPLY in h.tags(), 4.0)
+    assert h.tags() == [TAG_REPLY]
+    await h.wait_listening()
+    assert TAG_ACK not in h.tags() and TAG_FILLER not in h.tags()
+    await h.stop()
+
+
+async def test_ack_without_filler_when_reply_arrives_between_delays():
+    settings = fast_settings(ACK_ENABLED="true", ACK_DELAY_MS="50", FILLER_DELAY_MS="900")
+    phrases = FakePhrases(ack=clip(TAG_ACK, 0.25), filler=clip(TAG_FILLER, 0.3))
+    tts = FakeTTS(seconds=0.2, tags={GREETING_TEXT: TAG_GREETING, "There you are, sir.": TAG_REPLY})
+    brain = FakeBrain(transcripts=["hmm"], replies=["There you are, sir."], reply_delay=0.3)
+    h = Harness(settings, brain, tts, phrases)
+    await h.start()
+    assert await h.wait_listening()
+    assert await wait_until(lambda: h.frames_played(TAG_GREETING) >= 9, 3.0)
+    h.runs.clear()
+    await h.say(speech(0.3))
+    assert await wait_until(lambda: TAG_REPLY in h.tags(), 4.0)
+    assert h.tags() == [TAG_ACK, TAG_REPLY]
+    await h.stop()
+
+
+async def test_ack_disabled_plays_no_fillers_even_for_slow_replies():
+    settings = fast_settings(ACK_ENABLED="false", ACK_DELAY_MS="30", FILLER_DELAY_MS="120")
+    phrases = FakePhrases(ack=clip(TAG_ACK, 0.3), filler=clip(TAG_FILLER, 0.3))
+    tts = FakeTTS(seconds=0.2, tags={GREETING_TEXT: TAG_GREETING, "Done, sir.": TAG_REPLY})
+    brain = FakeBrain(transcripts=["slow"], replies=["Done, sir."], reply_delay=0.35)
+    h = Harness(settings, brain, tts, phrases)
+    await h.start()
+    assert await h.wait_listening()
+    assert await wait_until(lambda: h.frames_played(TAG_GREETING) >= 9, 3.0)
+    h.runs.clear()
+    await h.say(speech(0.3))
+    assert await wait_until(lambda: TAG_REPLY in h.tags(), 4.0)
+    assert h.tags() == [TAG_REPLY]
+    await h.stop()
+
+
+async def test_brain_error_speaks_apology_and_keeps_call_alive():
+    settings = fast_settings()
+    apology = "My apologies, sir, I am having trouble reaching my services at the moment."
+    tts = FakeTTS(seconds=0.25, tags={GREETING_TEXT: TAG_GREETING, apology: TAG_APOLOGY})
+    brain = FakeBrain(
+        transcripts=["what is the weather"],
+        reply_error=BrainError("Groq is rate-limiting the conversation right now.", apology),
+    )
+    h = Harness(settings, brain, tts)
+    await h.start()
+    assert await h.wait_listening()
+    assert await wait_until(lambda: h.frames_played(TAG_GREETING) >= 11, 3.0)
+
+    await h.say(speech(0.3))
+    assert await wait_until(lambda: TAG_APOLOGY in h.tags(), 4.0)
+    assert await h.wait_listening()
+    assert tts.calls == [GREETING_TEXT, apology]
+    assert h.session.history == []
+    assert h.session.transcript == []
+    await h.stop()
+
+
+async def test_transcribe_error_speaks_apology():
+    settings = fast_settings()
+    tts = FakeTTS(seconds=0.25, tags={GREETING_TEXT: TAG_GREETING, "Sorry, sir, my ears failed me.": TAG_APOLOGY})
+    brain = FakeBrain(transcribe_error=BrainError("Groq is unreachable.", "Sorry, sir, my ears failed me."))
+    h = Harness(settings, brain, tts)
+    await h.start()
+    assert await h.wait_listening()
+    assert await wait_until(lambda: h.frames_played(TAG_GREETING) >= 11, 3.0)
+    await h.say(speech(0.3))
+    assert await wait_until(lambda: TAG_APOLOGY in h.tags(), 4.0)
+    assert await h.wait_listening()
+    assert tts.calls == [GREETING_TEXT, "Sorry, sir, my ears failed me."]
+    await h.stop()
+
+
+async def test_tts_failure_falls_back_to_spoken_apology():
+    settings = fast_settings()
+    tts = FakeTTS(
+        seconds=0.25,
+        tags={GREETING_TEXT: TAG_GREETING, TURN_ERROR_TEXT: TAG_APOLOGY},
+        fail_texts={"It is clear, sir."},
+    )
+    brain = FakeBrain(transcripts=["weather?"], replies=["It is clear, sir."])
+    h = Harness(settings, brain, tts)
+    await h.start()
+    assert await h.wait_listening()
+    assert await wait_until(lambda: h.frames_played(TAG_GREETING) >= 11, 3.0)
+    await h.say(speech(0.3))
+    assert await wait_until(lambda: TAG_APOLOGY in h.tags(), 4.0)
+    assert await h.wait_listening()
+    assert tts.calls == [GREETING_TEXT, "It is clear, sir.", TURN_ERROR_TEXT]
+    assert h.session.history == []
+    await h.stop()
+
+
+async def test_total_tts_outage_is_survived_silently():
+    settings = fast_settings()
+    tts = FakeTTS(seconds=0.25, fail_texts={GREETING_TEXT, "It is clear, sir.", TURN_ERROR_TEXT})
+    brain = FakeBrain(transcripts=["weather?"], replies=["It is clear, sir."])
+    h = Harness(settings, brain, tts)
+    await h.start()
+    assert await h.wait_listening()  # greeting failed, still goes to listening
+    await h.say(speech(0.3))
+    assert await wait_until(lambda: len(tts.calls) == 3, 4.0)
+    assert await h.wait_listening()
+    assert h.task is not None and not h.task.done()
+    await h.stop()
+    assert len(tts.calls) == 3
+
+
+async def test_empty_transcript_is_ignored():
+    settings = fast_settings()
+    tts = FakeTTS(seconds=0.25, tags={GREETING_TEXT: TAG_GREETING, "Here now, sir.": TAG_REPLY})
+    brain = FakeBrain(transcripts=["", "  ", "are you there"], replies=["Here now, sir."])
+    h = Harness(settings, brain, tts)
+    await h.start()
+    assert await h.wait_listening()
+    assert await wait_until(lambda: h.frames_played(TAG_GREETING) >= 11, 3.0)
+
+    await h.say(speech(0.3))
+    assert await wait_until(lambda: len(brain.transcribe_calls) == 1, 3.0)
+    assert await h.wait_listening()
+    assert tts.calls == [GREETING_TEXT]
+    assert brain.reply_calls == []
+
+    await h.say(speech(0.3))  # second empty transcript
+    assert await wait_until(lambda: len(brain.transcribe_calls) == 2, 3.0)
+    assert await h.wait_listening()
+
+    await h.say(speech(0.3))
+    assert await wait_until(lambda: TAG_REPLY in h.tags(), 4.0)
+    assert brain.reply_calls[0][1] == "are you there"
+    assert len(brain.transcribe_calls) == 3
+    await h.stop()
+
+
+async def test_barge_in_stops_playback_and_captures_new_question():
+    settings = fast_settings(ACK_ENABLED="false", BARGE_IN="true", BARGE_IN_MS="200")
+    tts = FakeTTS(
+        seconds=2.0,
+        tags={GREETING_TEXT: TAG_GREETING, "First reply.": TAG_REPLY, "Second reply.": TAG_REPLY_2},
+    )
+    # The greeting should be short so listening starts quickly.
+    original_tags = dict(tts.tags)
+
+    class GreetingThenLongTTS(FakeTTS):
+        async def synthesize(self, text: str) -> bytes:
+            self.calls.append(text)
+            if text == GREETING_TEXT:
+                return clip(TAG_GREETING, 0.2)
+            return clip(original_tags.get(text, TAG_OTHER), self.seconds)
+
+    tts = GreetingThenLongTTS(seconds=2.0, tags=original_tags)
+    brain = FakeBrain(transcripts=["first question", "actually never mind"], replies=["First reply.", "Second reply."])
+    h = Harness(settings, brain, tts)
+    await h.start()
+    assert await h.wait_listening()
+    assert await wait_until(lambda: h.frames_played(TAG_GREETING) >= 9, 3.0)
+
+    # First question: triggers a 2-second (100 frame) reply.
+    await h.say(speech(0.3), silence_seconds=0.14)
+    assert await wait_until(lambda: TAG_REPLY in h.tags(), 4.0)
+    assert h.session.state == STATE_SPEAKING
+
+    # Caller interrupts after hearing only a fraction of it.
+    await h.say(speech(0.4), silence_seconds=0.18)
+    assert await wait_until(lambda: TAG_REPLY_2 in h.tags(), 5.0)
+    assert await h.wait_listening()
+
+    assert len(brain.transcribe_calls) == 2
+    assert brain.reply_calls[1][1] == "actually never mind"
+    assert brain.reply_calls[1][0] == [
+        {"role": "user", "content": "first question"},
+        {"role": "assistant", "content": "First reply."},
+    ]
+    played_of_first = h.frames_played(TAG_REPLY)
+    assert 1 <= played_of_first < 80, "playback should have been cut short by the barge-in"
+    assert h.tags().index(TAG_REPLY_2) > h.tags().index(TAG_REPLY)
+    assert h.session.history[-1] == {"role": "assistant", "content": "Second reply."}
+    await h.stop()
+
+
+async def test_barge_in_disabled_ignores_caller_speech_during_playback():
+    settings = fast_settings(ACK_ENABLED="false", BARGE_IN="false")
+    tags = {GREETING_TEXT: TAG_GREETING, "Long reply.": TAG_REPLY}
+
+    class TTS(FakeTTS):
+        async def synthesize(self, text: str) -> bytes:
+            self.calls.append(text)
+            if text == GREETING_TEXT:
+                return clip(TAG_GREETING, 0.2)
+            return clip(tags.get(text, TAG_OTHER), 1.2)
+
+    tts = TTS(tags=tags)
+    brain = FakeBrain(transcripts=["tell me a long story"], replies=["Long reply."])
+    h = Harness(settings, brain, tts)
+    await h.start()
+    assert await h.wait_listening()
+    assert await wait_until(lambda: h.frames_played(TAG_GREETING) >= 9, 3.0)
+
+    await h.say(speech(0.3), silence_seconds=0.14)
+    assert await wait_until(lambda: TAG_REPLY in h.tags(), 4.0)
+    # Loud speech while JARVIS is talking must be ignored (and flushed) when barge-in is off.
+    await h.say(speech(0.5), silence_seconds=0.16)
+    assert await wait_until(lambda: h.session.state == STATE_LISTENING, 5.0)
+    await asyncio.sleep(0.15)
+    assert len(brain.transcribe_calls) == 1
+    assert h.frames_played(TAG_REPLY) >= 55  # the whole 1.2 s clip (60 frames) was played
+    await h.stop()
+
+
+async def test_call_is_ended_after_max_duration():
+    settings = fast_settings(MAX_CALL_MINUTES="1")
+    clock = {"now": 500.0}
+    tts = FakeTTS(seconds=0.2, tags={GREETING_TEXT: TAG_GREETING})
+    brain = FakeBrain()
+    h = Harness(settings, brain, tts, clock=lambda: clock["now"])
+    await h.start()
+    assert await h.wait_listening()
+    clock["now"] = 561.0
+    await asyncio.wait_for(h.task, 3.0)
+    assert h.hangups == 1
+    assert h.session.state == STATE_ENDED
+    assert not h.session.active
+    await h.stop()
+
+
+async def test_outbound_call_speaks_initial_message_first():
+    settings = fast_settings()
+    message = "Sir, you have a new email from the bank."
+    tts = FakeTTS(seconds=0.25, tags={message: TAG_GREETING, "Shall I read it, sir?": TAG_REPLY})
+    brain = FakeBrain(transcripts=["yes please"], replies=["Shall I read it, sir?"])
+    h = Harness(settings, brain, tts, direction="outbound", initial_message=message)
+    await h.start()
+    assert await h.wait_listening()
+    assert tts.calls == [message]
+    assert h.tags() == [TAG_GREETING]
+    await h.say(speech(0.3))
+    assert await wait_until(lambda: TAG_REPLY in h.tags(), 4.0)
+    assert brain.reply_calls[0][1] == "yes please"
+    await h.stop()
+
+
+async def test_stop_during_thinking_does_not_speak():
+    settings = fast_settings()
+    tts = FakeTTS(seconds=0.25, tags={GREETING_TEXT: TAG_GREETING, "Too late, sir.": TAG_REPLY})
+    brain = FakeBrain(transcripts=["hello"], replies=["Too late, sir."], reply_delay=0.5)
+    h = Harness(settings, brain, tts)
+    await h.start()
+    assert await h.wait_listening()
+    assert await wait_until(lambda: h.frames_played(TAG_GREETING) >= 11, 3.0)
+    await h.say(speech(0.3))
+    assert await wait_until(lambda: h.session.state == STATE_THINKING, 3.0)
+    h.session.request_stop()
+    await asyncio.wait_for(h.task, 3.0)
+    assert h.session.state == STATE_ENDED
+    assert TAG_REPLY not in h.tags()
+    assert h.session.history == []
+    await h.stop()
+
+
+async def test_timed_out_limit_on_unit_clock():
+    settings = fast_settings(MAX_CALL_MINUTES="30")
+    clock = {"now": 0.0}
+    h = Harness(settings, FakeBrain(), FakeTTS(tags={GREETING_TEXT: TAG_GREETING}), clock=lambda: clock["now"])
+    assert h.session.elapsed == 0.0
+    clock["now"] = 10.0
+    # elapsed stays 0 until the session has started
+    assert h.session.elapsed == 0.0

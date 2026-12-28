@@ -1,0 +1,28 @@
+services:
+  jarvis:
+    build: .
+    image: jarvis-sip-agent:latest
+    container_name: jarvis-sip-agent
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      DATA_DIR: /app/data
+    ports:
+      - "8080:8080"
+    volumes:
+      - jarvis-data:/app/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8080/health > /dev/null || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  jarvis-data:

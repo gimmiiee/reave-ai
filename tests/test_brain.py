@@ -1,0 +1,391 @@
+from __future__ import annotations
+
+import json
+from datetime import datetime
+
+import httpx
+import pytest
+
+from app.brain import (
+    GROQ_BASE_URL,
+    ISLAMABAD_LAT,
+    ISLAMABAD_LON,
+    MAX_TOOL_ROUNDS,
+    JarvisBrain,
+    clean_reply,
+    normalize_pc_command,
+)
+from conftest import silence_pcm
+
+WEATHER_URL = "https://weather.test/v1/forecast"
+GEOCODE_URL = "https://geo.test/v1/search"
+BRIDGE_URL = "https://laptop.test/bridge"
+
+
+def chat_response(content=None, tool_calls=None) -> httpx.Response:
+    message: dict = {"role": "assistant", "content": content}
+    if tool_calls:
+        message["tool_calls"] = tool_calls
+    return httpx.Response(200, json={"choices": [{"index": 0, "message": message, "finish_reason": "stop"}]})
+
+
+def tool_call(name: str, arguments: dict, call_id: str = "call_1") -> dict:
+    return {"id": call_id, "type": "function", "function": {"name": name, "arguments": json.dumps(arguments)}}
+
+
+def make_brain(handler, **kwargs) -> JarvisBrain:
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    options = dict(
+        groq_api_key="gsk-test",
+        chat_model="openai/gpt-oss-120b",
+        stt_model="whisper-large-v3-turbo",
+        stt_language="en",
+        client=client,
+        weather_url=WEATHER_URL,
+        geocode_url=GEOCODE_URL,
+        clock=lambda: datetime(2026, 12, 28, 9, 30),
+    )
+    options.update(kwargs)
+    return JarvisBrain(**options)
+
+
+def weather_payload(temp=24.4, code=1, humidity=48.0, wind=11.2) -> httpx.Response:
+    return httpx.Response(200, json={
+        "current": {
+            "time": "2026-12-28T09:30",
+            "temperature_2m": temp,
+            "relative_humidity_2m": humidity,
+            "weather_code": code,
+            "wind_speed_10m": wind,
+        }
+    })
+
+
+# --------------------------------------------------------------------------- helpers
+def test_clean_reply_strips_quotes_markdown_and_whitespace():
+    assert clean_reply('  "Good evening, sir."  ') == "Good evening, sir."
+    assert clean_reply("**Sorted.**  It's done.") == "Sorted. It's done."
+    assert clean_reply("- First point") == "First point"
+    assert clean_reply(None) == ""
+    assert clean_reply("   ") == ""
+
+
+def test_normalize_pc_command():
+    assert normalize_pc_command({"action": "OPEN_APP", "target": "Google Chrome"}) == (
+        {"action": "open_app", "target": "chrome", "text": ""}, None,
+    )
+    assert normalize_pc_command({"action": "open_url", "target": "example.com"})[0]["target"] == "https://example.com"
+    assert normalize_pc_command({"action": "open_url", "target": "javascript:alert(1)"})[0]["target"] == ""
+    assert normalize_pc_command({"action": "open_url", "target": "ftp://x"})[1] is not None
+    typed = normalize_pc_command({"action": "type_text", "text": "Hello world", "target": "ignored"})
+    assert typed == ({"action": "type_text", "target": "", "text": "Hello world"}, None)
+    assert normalize_pc_command({"action": "type_text", "text": "  "})[1] is not None
+    assert normalize_pc_command({"action": "press_keys", "target": "Control + Shift + T"})[0]["target"] == "ctrl+shift+t"
+    assert normalize_pc_command({"action": "press_keys", "target": "Cmd + Space"})[0]["target"] == "win+space"
+    assert normalize_pc_command({"action": "press_keys", "target": ""})[1] is not None
+    assert normalize_pc_command({"action": "media", "target": "play"})[0]["target"] == "play_pause"
+    assert normalize_pc_command({"action": "media", "target": "volume_up"})[0]["target"] == "volume_up"
+    assert normalize_pc_command({"action": "media", "target": "nonsense"})[0]["target"] == "play_pause"
+    assert normalize_pc_command({"action": "status"})[0]["action"] == "status"
+    bad = normalize_pc_command({"action": "format_disk"})
+    assert bad[1] is not None and bad[0]["target"] == ""
+
+
+# --------------------------------------------------------------------------- speech to text
+async def test_transcribe_uploads_wav_to_groq():
+    seen = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["path"] = request.url.path
+        seen["auth"] = request.headers.get("authorization")
+        seen["content_type"] = request.headers.get("content-type", "")
+        seen["body"] = request.content
+        return httpx.Response(200, json={"text": "  what is the weather  "})
+
+    brain = make_brain(handler)
+    text = await brain.transcribe(silence_pcm(0.3))
+    assert text == "what is the weather"
+    assert seen["path"] == "/openai/v1/audio/transcriptions"
+    assert seen["auth"] == "Bearer gsk-test"
+    assert seen["content_type"].startswith("multipart/form-data")
+    assert b"whisper-large-v3-turbo" in seen["body"]
+    assert b"RIFF" in seen["body"]
+
+
+async def test_transcribe_error_maps_to_brain_error():
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(401, json={"error": {"message": "Invalid API Key"}})
+
+    brain = make_brain(handler)
+    with pytest.raises(Exception) as info:
+        await brain.transcribe(silence_pcm(0.3))
+    assert "API key" in str(info.value)
+
+
+# --------------------------------------------------------------------------- chat
+async def test_reply_plain_and_payload_shape():
+    seen = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["path"] = request.url.path
+        seen["payload"] = json.loads(request.content)
+        return chat_response(' "Good evening, sir. All systems are nominal." ')
+
+    brain = make_brain(handler)
+    reply = await brain.reply([{"role": "user", "content": "status"}, {"role": "assistant", "content": "Nominal."}], "and now?")
+    assert reply == "Good evening, sir. All systems are nominal."
+    assert seen["path"] == "/openai/v1/chat/completions"
+    payload = seen["payload"]
+    assert payload["model"] == "openai/gpt-oss-120b"
+    assert payload["temperature"] == 0.55
+    assert payload["tool_choice"] == "auto"
+    assert [tool["function"]["name"] for tool in payload["tools"]] == ["get_weather", "pc_command"]
+    roles = [message["role"] for message in payload["messages"]]
+    assert roles == ["system", "user", "assistant", "user"]
+    assert "Current date and time" in payload["messages"][0]["content"]
+
+
+async def test_reply_runs_tool_and_feeds_result_back():
+    requests: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/chat/completions"):
+            payload = json.loads(request.content)
+            requests.append(payload)
+            if len(requests) == 1:
+                return chat_response(None, [tool_call("get_weather", {"location": "Islamabad"})])
+            return chat_response("It is twenty-four degrees and mainly clear in Islamabad, sir.")
+        if str(request.url).startswith(WEATHER_URL):
+            query = dict(request.url.params)
+            assert float(query["latitude"]) == pytest.approx(ISLAMABAD_LAT, abs=0.01)
+            assert float(query["longitude"]) == pytest.approx(ISLAMABAD_LON, abs=0.01)
+            return weather_payload()
+        raise AssertionError(f"unexpected request {request.url}")
+
+    events = []
+
+    async def on_tool(name: str, arguments: dict) -> None:
+        events.append((name, arguments))
+
+    brain = make_brain(handler)
+    reply = await brain.reply([], "what's the weather like?", on_tool=on_tool)
+    assert reply == "It is twenty-four degrees and mainly clear in Islamabad, sir."
+    assert events == [("get_weather", {"location": "Islamabad"})]
+    assert len(requests) == 2
+    second = requests[1]["messages"]
+    assert second[-2]["role"] == "assistant" and second[-2]["tool_calls"][0]["id"] == "call_1"
+    assert second[-1]["role"] == "tool" and second[-1]["name"] == "get_weather"
+    result = json.loads(second[-1]["content"])
+    assert result["ok"] is True
+    assert result["temperature_c"] == 24.4
+    assert result["condition"] == "mainly clear skies"
+    assert result["humidity_percent"] == 48
+    assert result["wind_kmh"] == 11.2
+
+
+async def test_reply_pc_command_reaches_the_bridge():
+    seen = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/chat/completions"):
+            payload = json.loads(request.content)
+            if payload["messages"][-1]["role"] == "user":
+                return chat_response(None, [tool_call("pc_command", {"action": "open_app", "target": "Google Chrome", "text": ""})])
+            tool_result = json.loads(payload["messages"][-1]["content"])
+            assert tool_result["ok"] is True
+            return chat_response("Chrome is opening on your laptop, sir.")
+        if str(request.url).startswith(BRIDGE_URL):
+            seen["key"] = request.headers.get("x-api-key")
+            seen["body"] = json.loads(request.content)
+            return httpx.Response(200, json={"message": "Opened chrome."})
+        raise AssertionError(f"unexpected request {request.url}")
+
+    brain = make_brain(handler, pc_bridge_url=BRIDGE_URL, pc_bridge_key="bridge-secret")
+    reply = await brain.reply([], "open chrome on my laptop")
+    assert reply == "Chrome is opening on your laptop, sir."
+    assert seen["key"] == "bridge-secret"
+    assert seen["body"] == {"action": "open_app", "target": "chrome", "text": ""}
+
+
+async def test_reply_stops_offering_tools_on_the_final_round():
+    requests: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        requests.append(payload)
+        # Keep asking for a tool; once tools are no longer offered the content field is used.
+        return chat_response("Fine weather, sir.", [tool_call("get_weather", {})])
+
+    def weather_or_chat(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/chat/completions"):
+            return handler(request)
+        return weather_payload()
+
+    brain = make_brain(weather_or_chat)
+    reply = await brain.reply([], "weather?")
+    assert reply == "Fine weather, sir."
+    assert len(requests) == MAX_TOOL_ROUNDS
+    assert all("tools" in payload for payload in requests[:-1])
+    assert "tools" not in requests[-1]
+
+
+async def test_reply_retries_once_on_server_error(monkeypatch):
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        if len(calls) == 1:
+            return httpx.Response(503, json={"error": {"message": "overloaded"}})
+        return chat_response("Back online, sir.")
+
+    import app.brain as brain_module
+
+    async def fast_sleep(_seconds: float) -> None:
+        return None
+
+    monkeypatch.setattr(brain_module.asyncio, "sleep", fast_sleep)
+    brain = make_brain(handler)
+    assert await brain.reply([], "hello") == "Back online, sir."
+    assert len(calls) == 2
+
+
+async def test_reply_rate_limit_twice_raises_brain_error(monkeypatch):
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        return httpx.Response(429, json={"error": {"message": "rate limited"}})
+
+    import app.brain as brain_module
+
+    async def fast_sleep(_seconds: float) -> None:
+        return None
+
+    monkeypatch.setattr(brain_module.asyncio, "sleep", fast_sleep)
+    brain = make_brain(handler)
+    from app.brain import BrainError
+
+    with pytest.raises(BrainError) as info:
+        await brain.reply([], "hello")
+    assert len(calls) == 2
+    assert "rate" in str(info.value).lower()
+    assert info.value.spoken
+
+
+async def test_reply_empty_answer_raises():
+    def handler(request: httpx.Request) -> httpx.Response:
+        return chat_response("   ")
+
+    from app.brain import BrainError
+
+    brain = make_brain(handler)
+    with pytest.raises(BrainError):
+        await brain.reply([], "hello")
+
+
+# --------------------------------------------------------------------------- tools
+async def test_weather_defaults_to_islamabad():
+    brain = make_brain(lambda request: weather_payload(temp=31.0, code=0))
+    result = await brain.run_tool("get_weather", {})
+    assert result["ok"] is True
+    assert result["location"] == "Islamabad, Pakistan"
+    assert result["temperature_c"] == 31
+    assert result["condition"] == "clear skies"
+
+
+async def test_weather_geocodes_other_cities():
+    seen = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(str(request.url))
+        if str(request.url).startswith(GEOCODE_URL):
+            return httpx.Response(200, json={"results": [{"name": "London", "latitude": 51.5085, "longitude": -0.1257, "country_code": "GB", "admin1": "England"}]})
+        query = dict(request.url.params)
+        assert float(query["latitude"]) == pytest.approx(51.5085)
+        assert float(query["longitude"]) == pytest.approx(-0.1257)
+        return weather_payload(temp=9.6, code=61)
+
+    brain = make_brain(handler)
+    result = await brain.run_tool("get_weather", {"location": "London, UK"})
+    assert result["ok"] is True
+    assert result["location"] == "London, England, GB"
+    assert result["temperature_c"] == 9.6
+    assert result["condition"] == "slight rain"
+
+
+async def test_weather_unknown_city_and_service_failures():
+    def no_results(request: httpx.Request) -> httpx.Response:
+        if str(request.url).startswith(GEOCODE_URL):
+            return httpx.Response(200, json={"results": []})
+        raise AssertionError("weather endpoint should not be called")
+
+    brain = make_brain(no_results)
+    result = await brain.run_tool("get_weather", {"location": "Atlantis"})
+    assert result["ok"] is False and "Atlantis" in result["error"]
+
+    def broken(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/chat/completions"):
+            return chat_response("ok")
+        return httpx.Response(500)
+
+    brain = make_brain(broken)
+    result = await brain.run_tool("get_weather", {})
+    assert result["ok"] is False
+
+    def offline(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("offline", request=request)
+
+    brain = make_brain(offline)
+    result = await brain.run_tool("get_weather", {})
+    assert result["ok"] is False
+
+
+async def test_pc_command_requires_bridge_configuration():
+    brain = make_brain(lambda request: chat_response("x"), pc_bridge_url="", pc_bridge_key="")
+    result = await brain.run_tool("pc_command", {"action": "status"})
+    assert result["ok"] is False
+    assert result["configuration_required"] is True
+    assert "bridge" in result["error"].lower()
+
+
+async def test_pc_command_bridge_failures():
+    def unauthorized(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(401, json={"message": "bad key"})
+
+    brain = make_brain(unauthorized, pc_bridge_url=BRIDGE_URL, pc_bridge_key="k")
+    result = await brain.run_tool("pc_command", {"action": "status"})
+    assert result["ok"] is False and result["configuration_required"] is True and "secret key" in result["error"]
+
+    def timeout(request: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout("slow", request=request)
+
+    brain = make_brain(timeout, pc_bridge_url=BRIDGE_URL, pc_bridge_key="k")
+    result = await brain.run_tool("pc_command", {"action": "open_app", "target": "notepad"})
+    assert result["ok"] is False and result["configuration_required"] is True
+
+    def server_error(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(500, json={"message": "kaboom"})
+
+    brain = make_brain(server_error, pc_bridge_url=BRIDGE_URL, pc_bridge_key="k")
+    result = await brain.run_tool("pc_command", {"action": "media", "target": "mute"})
+    assert result["ok"] is False
+    assert result.get("configuration_required") is not True
+    assert result["bridge_status"] == 500
+    assert "kaboom" in result["error"]
+
+
+async def test_pc_command_reads_text_plain_responses():
+    def plain(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, text="Bridge is online and ready.", headers={"content-type": "text/plain"})
+
+    brain = make_brain(plain, pc_bridge_url=BRIDGE_URL, pc_bridge_key="k")
+    result = await brain.run_tool("pc_command", {"action": "status"})
+    assert result["ok"] is True
+    assert result["message"] == "Bridge is online and ready."
+
+
+async def test_unknown_tool_returns_error():
+    brain = make_brain(lambda request: chat_response("x"))
+    result = await brain.run_tool("launch_missiles", {})
+    assert result["ok"] is False
+    assert "Unknown tool" in result["error"]

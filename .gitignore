@@ -1,0 +1,22 @@
+# Secrets and local runtime state - never commit these
+.env
+.env.*
+!.env.example
+data/
+
+# Python caches and virtual environments
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.coverage
+htmlcov/
+.venv/
+venv/
+
+# Editors, OS files and logs
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+*.log

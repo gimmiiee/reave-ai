@@ -1,0 +1,133 @@
+"""Entry point: python -m app.main"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import sys
+
+import httpx
+import uvicorn
+
+from . import __version__
+from .agent import CallSession
+from .brain import JarvisBrain
+from .config import ACK_TEXT, FILLER_TEXT, ConfigError, Settings, load_settings
+from .server import create_app
+from .sip_client import SipClient
+from .tts import FishTTS, PhraseCache
+
+logger = logging.getLogger("jarvis")
+
+
+def _configure_logging() -> None:
+    level = os.environ.get("LOG_LEVEL", "INFO").upper()
+    logging.basicConfig(
+        level=getattr(logging, level, logging.INFO),
+        format="%(asctime)s %(levelname)-7s %(name)s: %(message)s",
+        datefmt="%H:%M:%S",
+        stream=sys.stdout,
+    )
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpcore").setLevel(logging.WARNING)
+
+
+async def run(settings: Settings) -> None:
+    loop = asyncio.get_running_loop()
+    data_dir = settings.data_dir
+    try:
+        data_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        logger.warning("Data directory %s is not writable (%s); phrase cache will stay in memory.", data_dir, exc)
+
+    http = httpx.AsyncClient(timeout=httpx.Timeout(60.0, connect=10.0))
+    brain = JarvisBrain(
+        groq_api_key=settings.groq_api_key,
+        chat_model=settings.groq_chat_model,
+        stt_model=settings.groq_stt_model,
+        stt_language=settings.stt_language,
+        pc_bridge_url=settings.pc_bridge_url,
+        pc_bridge_key=settings.pc_bridge_key,
+        client=http,
+    )
+    tts = FishTTS(
+        api_key=settings.fish_api_key,
+        voice_id=settings.fish_voice_id,
+        model=settings.fish_model,
+        audio_format=settings.fish_format,
+        ffmpeg_bin=settings.ffmpeg_bin,
+        client=http,
+    )
+    phrases = PhraseCache(tts, data_dir, {"ack": ACK_TEXT, "filler": FILLER_TEXT})
+    try:
+        ready = await phrases.warm()
+    except Exception:  # pragma: no cover - warm() never raises, this is belt and braces
+        logger.exception("Phrase pre-caching failed unexpectedly")
+        ready = []
+    if len(ready) < 2:
+        logger.warning(
+            "Only %d of 2 startup phrases are cached; replies still work, but the instant "
+            "'Yes, sir.' / 'One moment, sir.' reactions may be missing.", len(ready),
+        )
+
+    def session_factory(*, bridge, direction: str, initial_message: str, on_hangup) -> CallSession:
+        return CallSession(
+            settings=settings,
+            brain=brain,
+            tts=tts,
+            phrases=phrases,
+            bridge=bridge,
+            direction=direction,
+            initial_message=initial_message,
+            on_hangup=on_hangup,
+        )
+
+    def on_event(kind: str, payload: dict) -> None:
+        logger.debug("SIP event %s %s", kind, payload)
+
+    sip = SipClient(settings, session_factory=session_factory, loop=loop, on_event=on_event)
+    app = create_app(settings=settings, client=sip)
+    config = uvicorn.Config(
+        app,
+        host=settings.http_host,
+        port=settings.http_port,
+        log_level="warning",
+        access_log=False,
+        timeout_graceful_shutdown=8,
+    )
+    server = uvicorn.Server(config)
+
+    sip.start()
+    logger.info("HTTP trigger listening on http://%s:%s", settings.http_host, settings.http_port)
+    try:
+        await server.serve()
+    finally:
+        logger.info("Shutting down...")
+        try:
+            await asyncio.to_thread(sip.stop, 10.0)
+        except Exception:
+            logger.exception("Error while stopping the SIP client")
+        await http.aclose()
+        logger.info("Goodbye.")
+
+
+def main() -> int:
+    _configure_logging()
+    logger.info("JARVIS SIP voice agent %s", __version__)
+    try:
+        settings = load_settings()
+    except ConfigError as exc:
+        logger.error("Configuration error: %s", exc)
+        logger.error("Copy .env.example to .env and fill in the required values (see README.md).")
+        return 2
+    logger.info("Config: %s", settings.describe())
+    try:
+        asyncio.run(run(settings))
+    except KeyboardInterrupt:  # pragma: no cover
+        pass
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

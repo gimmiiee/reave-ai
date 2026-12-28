@@ -1,0 +1,230 @@
+"""Environment-driven configuration for the JARVIS SIP voice agent."""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Mapping
+
+from dotenv import load_dotenv
+
+TRUTHY = {"1", "true", "yes", "on"}
+FALSY = {"0", "false", "no", "off"}
+TRANSPORTS = ("tls", "tcp", "udp")
+
+# The two startup phrases that are rendered once and kept in memory for instant reactions.
+ACK_TEXT = "Yes, sir."
+FILLER_TEXT = "One moment, sir."
+
+
+class ConfigError(RuntimeError):
+    """Raised when required environment variables are missing or invalid."""
+
+
+def _env(env: Mapping[str, str], name: str, default: str = "") -> str:
+    value = env.get(name)
+    if value is None:
+        return default
+    return value.strip()
+
+
+def _bool(env: Mapping[str, str], name: str, default: bool) -> bool:
+    raw = _env(env, name)
+    if raw == "":
+        return default
+    low = raw.lower()
+    if low in TRUTHY:
+        return True
+    if low in FALSY:
+        return False
+    raise ConfigError(f"{name} must be true or false.")
+
+
+def _number(env, name, default, cast, lo, hi):
+    raw = _env(env, name)
+    if raw == "":
+        return default
+    try:
+        value = cast(raw)
+    except ValueError:
+        raise ConfigError(f"{name} must be a number.") from None
+    if not (lo <= value <= hi):
+        raise ConfigError(f"{name} must be between {lo} and {hi}.")
+    return value
+
+
+def _normalize_sip_uri(value: str, domain: str) -> str:
+    uri = value.strip()
+    if not uri:
+        return uri
+    if not uri.lower().startswith(("sip:", "sips:")):
+        uri = "sip:" + uri
+    if "@" not in uri:
+        uri = uri + "@" + domain
+    return uri
+
+
+@dataclass(frozen=True)
+class Settings:
+    # --- SIP account (sip.linphone.org) ---
+    sip_domain: str
+    sip_username: str
+    sip_password: str = field(repr=False)
+    user_sip_uri: str
+    sip_transport: str = "tls"
+    sip_port: int = 0
+    sip_tls_ca_file: str = "/etc/ssl/certs/ca-certificates.crt"
+    sip_tls_verify: bool = True
+    sip_registrar_uri: str = ""
+
+    # --- Groq (speech-to-text + chat) ---
+    groq_api_key: str = field(default="", repr=False)
+    groq_chat_model: str = "openai/gpt-oss-120b"
+    groq_stt_model: str = "whisper-large-v3-turbo"
+    stt_language: str = "en"
+
+    # --- Fish Audio (text-to-speech) ---
+    fish_api_key: str = field(default="", repr=False)
+    fish_voice_id: str = "88b183bfbdda44a09ad4474712b967f4"
+    fish_model: str = "s3-pro-free"
+    fish_format: str = "wav"
+
+    # --- Optional: Local PC Bridge on the user's Windows laptop ---
+    pc_bridge_url: str = ""
+    pc_bridge_key: str = field(default="", repr=False)
+
+    # --- HTTP trigger API ---
+    trigger_secret: str = field(default="", repr=False)
+    http_host: str = "0.0.0.0"
+    http_port: int = 8080
+
+    # --- Voice behaviour ---
+    greeting: str = "JARVIS here, sir. How may I help?"
+    ack_enabled: bool = True
+    ack_delay_s: float = 0.25
+    filler_delay_s: float = 1.1
+    barge_in: bool = True
+    barge_in_ms: int = 600
+    vad_silence_ms: int = 400
+    vad_min_speech_ms: int = 250
+    vad_max_utterance_s: float = 25.0
+    vad_min_threshold_db: float = -46.0
+    vad_noise_margin_db: float = 7.0
+    max_call_minutes: float = 30.0
+    max_history_messages: int = 16
+
+    # --- Misc ---
+    data_dir: Path = Path("./data")
+    ffmpeg_bin: str = "ffmpeg"
+
+    # ------------------------------------------------------------------ derived
+    @property
+    def account_id_uri(self) -> str:
+        return f"sip:{self.sip_username}@{self.sip_domain}"
+
+    @property
+    def registrar_uri(self) -> str:
+        if self.sip_registrar_uri:
+            return self.sip_registrar_uri
+        return f"sip:{self.sip_domain};transport={self.sip_transport}"
+
+    @property
+    def sip_effective_port(self) -> int:
+        if self.sip_port:
+            return self.sip_port
+        return 5061 if self.sip_transport == "tls" else 5060
+
+    def describe(self) -> str:
+        """A secret-free summary suitable for logs."""
+        bridge = "configured" if (self.pc_bridge_url and self.pc_bridge_key) else "not configured"
+        return (
+            f"account={self.account_id_uri} transport={self.sip_transport}:{self.sip_effective_port} "
+            f"registrar={self.registrar_uri} target={self.user_sip_uri} "
+            f"chat_model={self.groq_chat_model} stt_model={self.groq_stt_model} "
+            f"fish_model={self.fish_model} fish_format={self.fish_format} pc_bridge={bridge} "
+            f"http={self.http_host}:{self.http_port} vad_silence_ms={self.vad_silence_ms} "
+            f"ack={'on' if self.ack_enabled else 'off'} barge_in={'on' if self.barge_in else 'off'}"
+        )
+
+    # ------------------------------------------------------------------ loading
+    @classmethod
+    def from_env(cls, env: Mapping[str, str] | None = None) -> "Settings":
+        env = os.environ if env is None else env
+
+        transport = _env(env, "SIP_TRANSPORT", "tls").lower() or "tls"
+        if transport not in TRANSPORTS:
+            raise ConfigError("SIP_TRANSPORT must be one of: tls, tcp, udp.")
+
+        domain = _env(env, "SIP_DOMAIN", "sip.linphone.org") or "sip.linphone.org"
+        trigger_secret = _env(env, "TRIGGER_SECRET")
+
+        settings = cls(
+            sip_domain=domain,
+            sip_username=_env(env, "SIP_USERNAME"),
+            sip_password=env.get("SIP_PASSWORD", ""),
+            user_sip_uri=_normalize_sip_uri(_env(env, "USER_SIP_URI"), domain),
+            sip_transport=transport,
+            sip_port=_number(env, "SIP_PORT", 0, int, 0, 65535),
+            sip_tls_ca_file=_env(env, "SIP_TLS_CA_FILE", "/etc/ssl/certs/ca-certificates.crt"),
+            sip_tls_verify=_bool(env, "SIP_TLS_VERIFY", True),
+            sip_registrar_uri=_env(env, "SIP_REGISTRAR_URI"),
+            groq_api_key=_env(env, "GROQ_API_KEY"),
+            groq_chat_model=_env(env, "GROQ_CHAT_MODEL", "openai/gpt-oss-120b") or "openai/gpt-oss-120b",
+            groq_stt_model=_env(env, "GROQ_STT_MODEL", "whisper-large-v3-turbo") or "whisper-large-v3-turbo",
+            stt_language=_env(env, "STT_LANGUAGE", "en"),
+            fish_api_key=_env(env, "FISH_API_KEY"),
+            fish_voice_id=_env(env, "FISH_VOICE_ID", "88b183bfbdda44a09ad4474712b967f4") or "88b183bfbdda44a09ad4474712b967f4",
+            fish_model=_env(env, "FISH_MODEL", "s3-pro-free") or "s3-pro-free",
+            fish_format=(_env(env, "FISH_FORMAT", "wav") or "wav").lower(),
+            pc_bridge_url=_env(env, "PC_BRIDGE_URL").rstrip("/"),
+            pc_bridge_key=_env(env, "PC_BRIDGE_KEY"),
+            trigger_secret=trigger_secret,
+            http_host=_env(env, "HTTP_HOST", "0.0.0.0") or "0.0.0.0",
+            http_port=_number(env, "HTTP_PORT", 8080, int, 1, 65535),
+            greeting=_env(env, "GREETING", "JARVIS here, sir. How may I help?") or "JARVIS here, sir. How may I help?",
+            ack_enabled=_bool(env, "ACK_ENABLED", True),
+            ack_delay_s=_number(env, "ACK_DELAY_MS", 250, int, 0, 5000) / 1000.0,
+            filler_delay_s=_number(env, "FILLER_DELAY_MS", 1100, int, 100, 15000) / 1000.0,
+            barge_in=_bool(env, "BARGE_IN", True),
+            barge_in_ms=_number(env, "BARGE_IN_MS", 600, int, 200, 3000),
+            vad_silence_ms=_number(env, "VAD_SILENCE_MS", 400, int, 100, 3000),
+            vad_min_speech_ms=_number(env, "VAD_MIN_SPEECH_MS", 250, int, 40, 3000),
+            vad_max_utterance_s=_number(env, "VAD_MAX_UTTERANCE_S", 25.0, float, 3.0, 120.0),
+            vad_min_threshold_db=_number(env, "VAD_MIN_THRESHOLD_DB", -46.0, float, -80.0, -10.0),
+            vad_noise_margin_db=_number(env, "VAD_NOISE_MARGIN_DB", 7.0, float, 2.0, 30.0),
+            max_call_minutes=_number(env, "MAX_CALL_MINUTES", 30.0, float, 1.0, 480.0),
+            max_history_messages=_number(env, "MAX_HISTORY_MESSAGES", 16, int, 2, 100),
+            data_dir=Path(_env(env, "DATA_DIR", "./data") or "./data"),
+            ffmpeg_bin=_env(env, "FFMPEG_BIN", "ffmpeg") or "ffmpeg",
+        )
+
+        missing = [
+            name
+            for name, value in (
+                ("SIP_USERNAME", settings.sip_username),
+                ("SIP_PASSWORD", settings.sip_password),
+                ("USER_SIP_URI", settings.user_sip_uri),
+                ("GROQ_API_KEY", settings.groq_api_key),
+                ("FISH_API_KEY", settings.fish_api_key),
+                ("TRIGGER_SECRET", settings.trigger_secret),
+            )
+            if not value
+        ]
+        if missing:
+            raise ConfigError("Missing required environment variable(s): " + ", ".join(missing))
+
+        if settings.pc_bridge_url and not settings.pc_bridge_url.lower().startswith(("http://", "https://")):
+            raise ConfigError("PC_BRIDGE_URL must start with http:// or https:// (or be left empty).")
+
+        return settings
+
+
+def load_settings(env_file: str | os.PathLike[str] | None = None) -> Settings:
+    """Load a local .env file (if present) and build Settings from the environment."""
+    if env_file is None:
+        env_file = os.environ.get("ENV_FILE", ".env")
+    path = Path(env_file)
+    if path.is_file():
+        load_dotenv(path, override=False)
+    return Settings.from_env()

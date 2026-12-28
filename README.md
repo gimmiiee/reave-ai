@@ -1,0 +1,278 @@
+# JARVIS SIP Voice Agent
+
+A small, Docker-ready Python service that turns JARVIS into a real phone caller.
+
+- It registers a free [sip.linphone.org](https://sip.linphone.org) SIP account over TLS.
+- When something triggers `POST /call` (an n8n workflow, a cron job, a script), it rings **your own Linphone account**, reads the message aloud when you answer, and then stays on the line for a normal back-and-forth conversation.
+- You can also call the JARVIS account from Linphone and it answers and greets you.
+- Speech-to-text and the conversation use **Groq** (Whisper `whisper-large-v3-turbo` + `openai/gpt-oss-120b`); the voice is **Fish Audio** (`s3-pro-free`). Both APIs are called over plain HTTPS, so the container needs no microphone, sound card or PulseAudio.
+- Tools the model can use: `get_weather` (Open-Meteo, Islamabad) and `pc_command` (forwards a command to your Windows laptop's Local PC Bridge, the same bridge the PWA uses).
+
+Everything runs headless: SIP/RTP goes through PJSIP (pjsua2) with a null sound device, and audio is bridged directly as 16 kHz mono PCM.
+
+---
+
+## 1. Create the SIP accounts (one-time)
+
+You need **two** free accounts on `sip.linphone.org`:
+
+1. **JARVIS account** - the identity the agent registers with (for example `jarvis-abc123`). Create it from the Linphone app (Account Assistant -> "Create a free SIP account") or at the account manager, then note the username and password.
+2. **Your personal account** - the phone you answer on, already signed in on the Linphone app on your phone/desktop. Note its SIP address, for example `sip:yourname@sip.linphone.org`.
+
+> Use a separate account for JARVIS. If two devices register the same account, calls ring on whichever registered last.
+
+The agent talks SIP over **TLS on port 5061** (`SIP_REGISTRAR_URI=sip:sip.linphone.org;transport=tls`), which is the transport that works from typical cloud servers.
+
+## 2. Get the API keys
+
+| Service | Where | Variable |
+| --- | --- | --- |
+| Groq (STT + chat) | https://console.groq.com/keys | `GROQ_API_KEY` |
+| Fish Audio (TTS) | https://fish.audio/go-api | `FISH_API_KEY` |
+
+`FISH_VOICE_ID=88b183bfbdda44a09ad4474712b967f4` and `FISH_MODEL=s3-pro-free` are pre-filled in `.env.example`.
+
+## 3. Configure
+
+```bash
+cd sip-agent
+cp .env.example .env
+nano .env        # or any editor
+```
+
+Minimum values to change in `.env`:
+
+```dotenv
+SIP_DOMAIN=sip.linphone.org
+SIP_USERNAME=your_jarvis_sip_username
+SIP_PASSWORD=your_jarvis_sip_password
+USER_SIP_URI=sip:your_personal_username@sip.linphone.org
+GROQ_API_KEY=gsk_...
+FISH_API_KEY=...
+TRIGGER_SECRET=some-long-random-string
+```
+
+Optional:
+
+```dotenv
+# Forward laptop commands (same bridge the PWA uses). Leave unset to disable pc_command.
+PC_BRIDGE_URL=https://your-bridge-host/command
+PC_BRIDGE_KEY=your_bridge_api_key
+```
+
+Generate a trigger secret with `openssl rand -hex 32`. Never commit `.env`.
+
+## 4. Run it (Linux server with Docker)
+
+```bash
+# from the sip-agent folder that contains docker-compose.yml and .env
+docker compose up -d --build
+docker compose logs -f jarvis
+```
+
+On startup you should see the phrase cache warm up, the SIP worker start, and a registration line. Check it:
+
+```bash
+curl -s http://127.0.0.1:8080/health
+```
+
+```json
+{"ok":true,"status":"ok","version":"1.0.0","sip_registered":true,"registration":{"code":200,"reason":"OK","expiration":300},"call_active":false,"call_direction":""}
+```
+
+`"status":"waiting_for_registration"` means the process is up but the SIP REGISTER has not succeeded yet - the logs show the SIP response code (a wrong password returns 403/401 from `sip.linphone.org`).
+
+Plain commands without Compose:
+
+```bash
+docker build -t jarvis-sip-agent:latest .
+docker run -d --name jarvis-sip-agent --restart unless-stopped \
+  --env-file .env -p 127.0.0.1:8080:8080 \
+  -v jarvis-data:/app/data \
+  jarvis-sip-agent:latest
+```
+
+> Binding `127.0.0.1:8080` keeps `/call` private to the server. If your automation (n8n, etc.) runs on another machine, put the endpoint behind a reverse proxy with HTTPS, or open the port in the firewall and rely on `TRIGGER_SECRET`.
+
+### Published image (GitHub Container Registry)
+
+Every push to `main` (or a manual run via **Actions -> Publish Docker image to GHCR -> Run workflow**) builds this folder's `Dockerfile` and publishes:
+
+```
+ghcr.io/gimmiiee/reave-ai:latest
+```
+
+The workflow lives in `.github/workflows/docker-publish.yml` and logs in with the built-in `GITHUB_TOKEN`. If your host (for example Altare.gg Docker Apps) cannot pull a private package, either make the package public under GitHub -> your profile -> Packages -> `reave-ai` -> Package settings -> Change visibility, or add GitHub Container Registry credentials to the host.
+
+To run the published image instead of building locally:
+
+```bash
+docker pull ghcr.io/gimmiiee/reave-ai:latest
+docker run -d --name jarvis-sip-agent --restart unless-stopped \
+  --env-file .env -p 127.0.0.1:8080:8080 \
+  -v jarvis-data:/app/data \
+  ghcr.io/gimmiiee/reave-ai:latest
+```
+
+For Altare.gg Docker Apps, use the same image with container port `8080` (health check `/health`), the environment variables from section 3, and optionally a volume mounted at `/app/data` to keep the phrase cache. On a cloud host that needs a public endpoint, bind `0.0.0.0:8080` (the image default) and keep `/call` protected by `TRIGGER_SECRET`.
+
+## 5. Trigger a call
+
+`POST /call` rings `USER_SIP_URI`. When you answer, JARVIS reads `message` aloud and then keeps listening so you can talk back.
+
+```bash
+curl -s -X POST http://127.0.0.1:8080/call \
+  -H "Content-Type: application/json" \
+  -H "X-Trigger-Secret: $TRIGGER_SECRET" \
+  -d '{"message": "Sir, you have a new email from the bank. Shall I read it to you?"}'
+```
+
+```json
+{"ok":true,"status":"ringing","calling":"sip:your_personal_username@sip.linphone.org"}
+```
+
+### Responses
+
+| Status | `error` | Meaning |
+| --- | --- | --- |
+| 200 | - | Call is ringing |
+| 400 | `empty_message` / `message_too_long` | `message` is blank or longer than 1500 characters |
+| 401 | `unauthorized` | Missing or wrong `X-Trigger-Secret` |
+| 409 | `busy` | Another call is already in progress |
+| 503 | `not_registered` / `unavailable` | SIP account not registered yet, or agent is starting |
+
+### n8n
+
+Add an **HTTP Request** node:
+
+- Method: `POST`
+- URL: `http://<server>:8080/call` (or your HTTPS proxy URL)
+- Send Headers: `X-Trigger-Secret` = your secret
+- Send Body: JSON, e.g. `{"message": "Sir, you have a new email from {{ $json.from }} about {{ $json.subject }}."}`
+
+## 6. What happens on a call
+
+1. **Inbound (you call JARVIS):** the call is answered immediately, JARVIS speaks `GREETING` (`JARVIS here, sir. How may I help?`). A second simultaneous call gets "486 Busy Here".
+2. **Outbound (`POST /call`):** JARVIS speaks `message` as soon as you answer.
+3. **Listening:** voice activity detection cuts an utterance after about `VAD_SILENCE_MS` (400 ms) of silence. The PCM is sent to Groq Whisper.
+4. **Thinking:** the LLM may call `get_weather` or `pc_command`. If it takes longer than `ACK_DELAY_MS` / `FILLER_DELAY_MS`, JARVIS plays two pre-rendered phrases ("Yes, sir." then "One moment, sir.") from the cache in `/app/data` so the line never goes quiet.
+5. **Speaking:** the reply (1-2 short sentences) is synthesised by Fish Audio, converted to 16 kHz PCM by ffmpeg and streamed into the call.
+6. **Barge-in:** if you start talking while JARVIS is speaking (600 ms of speech), playback stops and what you said is treated as the next question.
+7. **Errors:** a tool/API failure is spoken as a short apology and is not remembered in the conversation history. The call stays up. The call ends automatically after `MAX_CALL_MINUTES` (30) or when either side hangs up.
+
+History keeps the last `MAX_HISTORY_MESSAGES` (16) messages per call; nothing is stored between calls.
+
+### PC Bridge protocol
+
+`pc_command` sends this JSON to `PC_BRIDGE_URL` with header `X-API-Key: <PC_BRIDGE_KEY>`:
+
+```json
+{"action": "open_app", "target": "notepad", "text": ""}
+```
+
+`action` is one of `open_app` (chrome, thunderbird, notepad, calculator, explorer, terminal, vscode), `open_url` (http/https only), `type_text`, `press_keys` (e.g. `ctrl+l`), `media` (play_pause, next, previous, volume_up, volume_down, mute) or `status`.
+
+---
+
+## Configuration reference
+
+| Variable | Default | Notes |
+| --- | --- | --- |
+| `SIP_DOMAIN` | `sip.linphone.org` | Required |
+| `SIP_USERNAME` / `SIP_PASSWORD` | - | Required; JARVIS account |
+| `USER_SIP_URI` | - | Required; who `POST /call` rings. Shorthand `name` becomes `sip:name@sip.linphone.org` |
+| `SIP_TRANSPORT` | `tls` | `tls` (5061), `tcp` or `udp` (5060) |
+| `SIP_PORT` / `SIP_REGISTRAR_URI` | 0 / auto | Only override if your provider is different |
+| `SIP_TLS_VERIFY` | `true` | Keep on unless debugging |
+| `GROQ_API_KEY` | - | Required |
+| `GROQ_CHAT_MODEL` | `openai/gpt-oss-120b` | |
+| `GROQ_STT_MODEL` | `whisper-large-v3-turbo` | |
+| `STT_LANGUAGE` | `en` | |
+| `FISH_API_KEY` | - | Required |
+| `FISH_VOICE_ID` | `88b183bfbdda44a09ad4474712b967f4` | |
+| `FISH_MODEL` | `s3-pro-free` | Sent as the `model` header |
+| `FISH_FORMAT` | `wav` | `wav` or `mp3` (both converted via ffmpeg) |
+| `TRIGGER_SECRET` | - | Required; checked against `X-Trigger-Secret` |
+| `HTTP_HOST` / `HTTP_PORT` | `0.0.0.0` / `8080` | |
+| `PC_BRIDGE_URL` / `PC_BRIDGE_KEY` | unset | Optional laptop bridge |
+| `GREETING` | `JARVIS here, sir. How may I help?` | First line on inbound calls |
+| `ACK_ENABLED` | `true` | Pre-cached "Yes, sir." / "One moment, sir." |
+| `ACK_DELAY_MS` / `FILLER_DELAY_MS` | `250` / `1100` | When the cached phrases start |
+| `BARGE_IN` / `BARGE_IN_MS` | `true` / `600` | Interrupting JARVIS by speaking |
+| `VAD_SILENCE_MS` | `400` | End-of-utterance silence |
+| `VAD_MIN_SPEECH_MS` | `250` | Shorter sounds are ignored |
+| `VAD_MAX_UTTERANCE_S` | `25` | Hard cut-off for one utterance |
+| `VAD_MIN_THRESHOLD_DB` / `VAD_NOISE_MARGIN_DB` | `-46` / `7` | VAD sensitivity; the noise floor adapts during a call |
+| `MAX_CALL_MINUTES` | `30` | Automatic hang-up |
+| `MAX_HISTORY_MESSAGES` | `16` | Per-call conversation memory |
+| `DATA_DIR` | `/app/data` in Docker, `./data` locally | Phrase cache; backed by the `jarvis-data` volume |
+| `FFMPEG_BIN` | `ffmpeg` | |
+| `LOG_LEVEL` | `INFO` | Set `DEBUG` for SIP events |
+
+## Operating
+
+```bash
+docker compose logs -f jarvis        # follow logs (stdout, JSON file driver capped at 3 x 10 MB)
+docker compose restart jarvis        # restart
+docker compose down                  # stop (the jarvis-data volume is kept)
+docker compose up -d --build         # rebuild after code or dependency changes
+```
+
+The container has a `HEALTHCHECK` on `GET /health`; `docker ps` shows `healthy` once the HTTP API is up (`/health` returns 200 even while waiting for SIP registration - read the JSON `status` field for the real state).
+
+The phrase cache ("Yes, sir.", "One moment, sir.") lives in the `jarvis-data` named volume. It is rendered on first start (needs a working Fish Audio key) and reused afterwards; delete the volume to force a re-render:
+
+```bash
+docker compose down && docker volume rm sip-agent_jarvis-data && docker compose up -d
+```
+
+## Troubleshooting
+
+| Symptom | Likely cause |
+| --- | --- |
+| `status: waiting_for_registration`, log shows 401/403 | Wrong `SIP_USERNAME` / `SIP_PASSWORD`, or the account does not exist yet |
+| Container starts, logs show `Configuration error: ...` then exits | A required variable is missing in `.env` (the message names it) |
+| `POST /call` returns `not_registered` | Wait for `/health` to report `"sip_registered":true` |
+| `POST /call` returns 200 but your phone never rings | Check `USER_SIP_URI`; make sure your Linphone is registered and reachable from the internet (not only LAN) |
+| JARVIS does not hear you | Mic permission on the Linphone device, or VAD threshold: try `VAD_MIN_THRESHOLD_DB=-50` |
+| `Only 0 of 2 startup phrases are cached` warning | Fish Audio key/quota problem; calls still work, but without the instant "Yes, sir." filler |
+| Calls drop after ~30 minutes | `MAX_CALL_MINUTES` limit (by design) |
+| Inbound call from Linphone does not arrive | Registration is over TLS with connection reuse, so it normally works behind NAT; if your server's network blocks it, place the call from JARVIS side via `POST /call` or set `SIP_TRANSPORT=tcp` |
+
+## Development and self-checks
+
+The pjsua2 Python wheel is Linux x86_64 only, so the supported way to run the real SIP stack is the Docker image.
+
+```bash
+# unit tests (no pjsua2 needed) - run locally with Python 3.12 + requirements-dev.txt
+pip install -r requirements.txt -r requirements-dev.txt
+python -m pytest
+
+# or inside the image
+docker run --rm --user root -v "$PWD/tests:/app/tests:ro" -v "$PWD/pytest.ini:/app/pytest.ini:ro" \
+  jarvis-sip-agent:latest bash -c "pip install -q --root-user-action=ignore pytest pytest-asyncio && python -m pytest -p no:cacheprovider"
+
+# end-to-end loopback check with the real pjsua2 endpoint (fake brain/TTS, no network or SIP account needed)
+docker run --rm -v "$PWD/tests/harness:/app/tests/harness:ro" jarvis-sip-agent:latest \
+  bash -c "python tests/harness/loopback_agent.py inbound && python tests/harness/loopback_agent.py outbound"
+```
+
+The loopback harness starts a second PJSIP endpoint in the same container acting as your phone, places/receives a real SIP call over UDP on `127.0.0.1`, sends a test "utterance" as an audio tone, checks that the agent's reply tone comes back, hangs up and verifies the clean teardown.
+
+## Project layout
+
+```text
+sip-agent/
+  app/
+    main.py        entry point: phrase cache -> SIP client -> HTTP server -> graceful shutdown
+    config.py      .env parsing and validation
+    sip_client.py  pjsua2 wrapper (the only module that imports pjsua2)
+    agent.py       CallSession: greeting, VAD listen, reply, barge-in, hang-up rules
+    brain.py       Groq Whisper + chat + tools (get_weather, pc_command)
+    tts.py         Fish Audio client and on-disk phrase cache
+    audio.py       16 kHz frame buffer bridging the SIP audio port and the call session
+    vad.py         energy VAD with adaptive noise floor
+    server.py      FastAPI: GET /health, POST /call
+  tests/           pytest suite + tests/harness loopback scripts
+  Dockerfile, docker-compose.yml, .env.example, requirements*.txt
+```
