@@ -13,7 +13,8 @@ TRUTHY = {"1", "true", "yes", "on"}
 FALSY = {"0", "false", "no", "off"}
 TRANSPORTS = ("tls", "tcp", "udp")
 
-# The two startup phrases that are rendered once and kept in memory for instant reactions.
+# Startup phrases rendered once and kept in memory for instant reactions.
+GREETING_TEXT = "JARVIS here, sir. How may I help?"
 ACK_TEXT = "Yes, sir."
 FILLER_TEXT = "One moment, sir."
 
@@ -100,7 +101,7 @@ class Settings:
     http_port: int = 8080
 
     # --- Voice behaviour ---
-    greeting: str = "JARVIS here, sir. How may I help?"
+    greeting: str = GREETING_TEXT
     ack_enabled: bool = True
     ack_delay_s: float = 0.25
     filler_delay_s: float = 1.1
@@ -182,7 +183,7 @@ class Settings:
             trigger_secret=trigger_secret,
             http_host=_env(env, "HTTP_HOST", "0.0.0.0") or "0.0.0.0",
             http_port=_number(env, "HTTP_PORT", 8080, int, 1, 65535),
-            greeting=_env(env, "GREETING", "JARVIS here, sir. How may I help?") or "JARVIS here, sir. How may I help?",
+            greeting=_env(env, "GREETING", GREETING_TEXT) or GREETING_TEXT,
             ack_enabled=_bool(env, "ACK_ENABLED", True),
             ack_delay_s=_number(env, "ACK_DELAY_MS", 250, int, 0, 5000) / 1000.0,
             filler_delay_s=_number(env, "FILLER_DELAY_MS", 1100, int, 100, 15000) / 1000.0,

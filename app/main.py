@@ -13,10 +13,10 @@ import uvicorn
 from . import __version__
 from .agent import CallSession
 from .brain import JarvisBrain
-from .config import ACK_TEXT, FILLER_TEXT, ConfigError, Settings, load_settings
+from .config import ConfigError, Settings, load_settings
 from .server import create_app
 from .sip_client import SipClient
-from .tts import FishTTS, PhraseCache
+from .tts import STARTUP_PHRASES, FishTTS, PhraseCache
 
 logger = logging.getLogger("jarvis")
 
@@ -59,16 +59,18 @@ async def run(settings: Settings) -> None:
         ffmpeg_bin=settings.ffmpeg_bin,
         client=http,
     )
-    phrases = PhraseCache(tts, data_dir, {"ack": ACK_TEXT, "filler": FILLER_TEXT})
+    # The greeting follows GREETING (default matches STARTUP_PHRASES["greeting"]); fillers are fixed.
+    phrases = PhraseCache(tts, data_dir, {**STARTUP_PHRASES, "greeting": settings.greeting})
     try:
         ready = await phrases.warm()
     except Exception:  # pragma: no cover - warm() never raises, this is belt and braces
         logger.exception("Phrase pre-caching failed unexpectedly")
         ready = []
-    if len(ready) < 2:
+    if len(ready) < len(STARTUP_PHRASES):
         logger.warning(
-            "Only %d of 2 startup phrases are cached; replies still work, but the instant "
-            "'Yes, sir.' / 'One moment, sir.' reactions may be missing.", len(ready),
+            "Only %d of %d startup phrases are cached; replies still work, but the instant "
+            "greeting and 'Yes, sir.' / 'One moment, sir.' reactions may be missing.",
+            len(ready), len(STARTUP_PHRASES),
         )
 
     def session_factory(*, bridge, direction: str, initial_message: str, on_hangup) -> CallSession:

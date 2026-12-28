@@ -11,11 +11,23 @@ from pathlib import Path
 import httpx
 
 from .audio import AudioError, BYTES_PER_SECOND, decode_to_pcm_async, pcm_seconds
+from .config import ACK_TEXT, FILLER_TEXT, GREETING_TEXT
 
 logger = logging.getLogger("jarvis.tts")
 
 FISH_TTS_URL = "https://api.fish.audio/v1/tts"
 FALLBACK_FORMAT = "mp3"
+
+# Fish Audio request limits: fail fast so a slow TTS call never stalls a live phone call.
+TTS_READ_TIMEOUT_S = 12.0
+TTS_CONNECT_TIMEOUT_S = 5.0
+
+# Startup phrases rendered once and cached so routine lines play without a live Fish Audio request.
+STARTUP_PHRASES: dict[str, str] = {
+    "greeting": GREETING_TEXT,
+    "ack": ACK_TEXT,
+    "filler": FILLER_TEXT,
+}
 
 
 class TTSError(RuntimeError):
@@ -58,7 +70,8 @@ class FishTTS:
         ffmpeg_bin: str = "ffmpeg",
         base_url: str = FISH_TTS_URL,
         client: httpx.AsyncClient | None = None,
-        timeout: float = 45.0,
+        timeout: float = TTS_READ_TIMEOUT_S,
+        connect_timeout: float = TTS_CONNECT_TIMEOUT_S,
     ) -> None:
         self.api_key = api_key
         self.voice_id = voice_id
@@ -67,7 +80,10 @@ class FishTTS:
         self._ffmpeg_bin = ffmpeg_bin
         self._base_url = base_url
         self._own_client = client is None
-        self._client = client or httpx.AsyncClient(timeout=httpx.Timeout(timeout, connect=10.0))
+        # Applied per request as well, so a shared client (e.g. Groq's 60 s client) cannot
+        # stretch Fish Audio calls past these limits.
+        self._timeout = httpx.Timeout(timeout, connect=connect_timeout)
+        self._client = client or httpx.AsyncClient(timeout=self._timeout)
 
     async def aclose(self) -> None:
         if self._own_client:
@@ -103,7 +119,11 @@ class FishTTS:
             "model": self.model,
         }
         try:
-            response = await self._client.post(self._base_url, json=payload, headers=headers)
+            response = await self._client.post(
+                self._base_url, json=payload, headers=headers, timeout=self._timeout
+            )
+        except httpx.TimeoutException as exc:
+            raise TTSError(f"Fish Audio timed out ({exc.__class__.__name__}).") from None
         except httpx.HTTPError as exc:
             raise TTSError(f"Fish Audio is unreachable ({exc.__class__.__name__}).") from None
         body = response.content
@@ -153,6 +173,9 @@ class PhraseCache:
                     clip = await self._tts.synthesize(text)
                 except TTSError as exc:
                     logger.warning("Could not pre-cache %r: %s", text, exc)
+                    continue
+                except Exception:
+                    logger.exception("Unexpected error while pre-caching %r", text)
                     continue
                 self._save(path, clip)
             self._clips[name] = clip

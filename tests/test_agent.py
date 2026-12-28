@@ -42,8 +42,12 @@ def clip(tag: int, seconds: float) -> bytes:
 
 
 class FakePhrases:
-    def __init__(self, ack: bytes | None = None, filler: bytes | None = None) -> None:
+    def __init__(
+        self, ack: bytes | None = None, filler: bytes | None = None, greeting: bytes | None = None
+    ) -> None:
         self._clips = {}
+        if greeting is not None:
+            self._clips["greeting"] = greeting
         if ack is not None:
             self._clips["ack"] = ack
         if filler is not None:
@@ -206,6 +210,48 @@ async def test_greeting_then_one_exchange():
     ]
     assert h.session.transcript == [("what is the weather", "It is clear and cool, sir.")]
     assert h.tags() == [TAG_GREETING, TAG_REPLY]
+    await h.stop()
+    assert h.session.state == STATE_ENDED
+
+
+async def test_inbound_greeting_plays_from_cache_without_tts():
+    settings = fast_settings()
+    tts = FakeTTS(seconds=0.25, tags={"It is clear, sir.": TAG_REPLY})
+    phrases = FakePhrases(greeting=clip(TAG_GREETING, 0.25))
+    brain = FakeBrain(transcripts=["weather?"], replies=["It is clear, sir."])
+    h = Harness(settings, brain, tts, phrases)
+    await h.start()
+    assert await h.wait_listening()
+    assert await wait_until(lambda: TAG_GREETING in h.tags(), 2.0)
+    assert tts.calls == []  # greeting came from the cache: no live Fish Audio request
+
+    await h.say(speech(0.3))
+    assert await wait_until(lambda: TAG_REPLY in h.tags(), 4.0)
+    assert await h.wait_listening()
+    assert tts.calls == ["It is clear, sir."]
+    await h.stop()
+
+
+class ExplodingGreetingTTS(FakeTTS):
+    async def synthesize(self, text: str) -> bytes:
+        if text == GREETING_TEXT:
+            self.calls.append(text)
+            raise RuntimeError("unexpected TTS failure")
+        return await super().synthesize(text)
+
+
+async def test_unexpected_greeting_tts_failure_falls_back_to_listening():
+    settings = fast_settings()
+    tts = ExplodingGreetingTTS(seconds=0.25, tags={"Here now, sir.": TAG_REPLY})
+    brain = FakeBrain(transcripts=["are you there"], replies=["Here now, sir."])
+    h = Harness(settings, brain, tts)
+    await h.start()
+    assert await h.wait_listening()  # greeting failed, call still reaches listening
+    assert h.task is not None and not h.task.done()
+
+    await h.say(speech(0.3))
+    assert await wait_until(lambda: TAG_REPLY in h.tags(), 4.0)
+    assert await h.wait_listening()
     await h.stop()
     assert h.session.state == STATE_ENDED
 

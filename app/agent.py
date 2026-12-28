@@ -192,7 +192,9 @@ class CallSession:
         self._set_state(STATE_GREETING)
         self._flush_input()
         if greeting:
-            await self._speak(greeting, allow_barge=True)
+            # Inbound calls use the pre-rendered greeting clip, so answering never waits on Fish Audio.
+            cache_key = "greeting" if greeting == self._settings.greeting else None
+            await self._speak(greeting, allow_barge=True, cache_key=cache_key)
 
         while not self._stop.is_set():
             if self._timed_out():
@@ -332,13 +334,24 @@ class CallSession:
             return not turn.reply_ready.is_set()
 
     # ------------------------------------------------------------------ speaking
-    async def _speak(self, text: str, *, allow_barge: bool) -> bool:
-        """Synthesise and play one line. Returns True if the caller barged in."""
-        try:
-            pcm = await self._tts.synthesize(text)
-        except TTSError as exc:
-            logger.warning("Greeting/notice could not be synthesised: %s", exc)
-            return False
+    async def _speak(self, text: str, *, allow_barge: bool, cache_key: str | None = None) -> bool:
+        """Play one line, preferring a cached phrase. Returns True if the caller barged in."""
+        pcm: bytes | None = None
+        if cache_key:
+            pcm = self._phrases.get(cache_key)
+        if not pcm:
+            try:
+                pcm = await self._tts.synthesize(text)
+            except TTSError as exc:
+                logger.warning("Greeting/notice could not be synthesised: %s", exc)
+                return False
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                # Any unexpected TTS failure (not just TTSError) must not stall the call:
+                # skip the line and carry straight on to listening.
+                logger.exception("Unexpected error while synthesising greeting/notice; continuing without it")
+                return False
         if self._stop.is_set() or not pcm:
             return False
         self._set_state(STATE_SPEAKING)

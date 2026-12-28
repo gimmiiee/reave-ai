@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import pytest
 
-from app.config import ACK_TEXT, FILLER_TEXT, ConfigError, Settings
+from app.config import ACK_TEXT, FILLER_TEXT, GREETING_TEXT, ConfigError, Settings
 from conftest import env, make_settings
 
 REQUIRED = ("SIP_USERNAME", "SIP_PASSWORD", "USER_SIP_URI", "GROQ_API_KEY", "FISH_API_KEY", "TRIGGER_SECRET")
@@ -23,6 +23,7 @@ def test_settings_from_env_defaults():
     assert settings.vad_silence_ms == 400
     assert settings.ack_delay_s == pytest.approx(0.25)
     assert settings.filler_delay_s == pytest.approx(1.1)
+    assert settings.greeting == GREETING_TEXT == "JARVIS here, sir. How may I help?"
     assert (ACK_TEXT, FILLER_TEXT) == ("Yes, sir.", "One moment, sir.")
 
 

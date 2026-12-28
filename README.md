@@ -152,7 +152,7 @@ Add an **HTTP Request** node:
 
 ## 6. What happens on a call
 
-1. **Inbound (you call JARVIS):** the call is answered immediately, JARVIS speaks `GREETING` (`JARVIS here, sir. How may I help?`). A second simultaneous call gets "486 Busy Here".
+1. **Inbound (you call JARVIS):** the call is answered immediately, JARVIS speaks `GREETING` (`JARVIS here, sir. How may I help?`) from the startup phrase cache, so answering never waits for a live Fish Audio request. A second simultaneous call gets "486 Busy Here".
 2. **Outbound (`POST /call`):** JARVIS speaks `message` as soon as you answer.
 3. **Listening:** voice activity detection cuts an utterance after about `VAD_SILENCE_MS` (400 ms) of silence. The PCM is sent to Groq Whisper.
 4. **Thinking:** the LLM may call `get_weather` or `pc_command`. If it takes longer than `ACK_DELAY_MS` / `FILLER_DELAY_MS`, JARVIS plays two pre-rendered phrases ("Yes, sir." then "One moment, sir.") from the cache in `/app/data` so the line never goes quiet.
@@ -235,7 +235,7 @@ docker compose down && docker volume rm sip-agent_jarvis-data && docker compose 
 | `POST /call` returns `not_registered` | Wait for `/health` to report `"sip_registered":true` |
 | `POST /call` returns 200 but your phone never rings | Check `USER_SIP_URI`; make sure your Linphone is registered and reachable from the internet (not only LAN) |
 | JARVIS does not hear you | Mic permission on the Linphone device, or VAD threshold: try `VAD_MIN_THRESHOLD_DB=-50` |
-| `Only 0 of 2 startup phrases are cached` warning | Fish Audio key/quota problem; calls still work, but without the instant "Yes, sir." filler |
+| `Only 0 of 3 startup phrases are cached` warning | Fish Audio key/quota problem; calls still work, but without the instant greeting and "Yes, sir." / "One moment, sir." fillers |
 | Calls drop after ~30 minutes | `MAX_CALL_MINUTES` limit (by design) |
 | Inbound call from Linphone does not arrive | Registration is over TLS with connection reuse, so it normally works behind NAT; if your server's network blocks it, place the call from JARVIS side via `POST /call` or set `SIP_TRANSPORT=tcp` |
 
