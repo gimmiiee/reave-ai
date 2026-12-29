@@ -35,7 +35,14 @@ def test_get_current_time_defaults_to_now():
 # --------------------------------------------------------------------------- schemas
 def test_tool_schemas_are_openai_compatible():
     names = [schema["function"]["name"] for schema in tools.TOOL_SCHEMAS]
-    assert names == ["get_current_time", "web_search", "remember_fact", "forget_fact"]
+    assert names == [
+        "get_current_time",
+        "web_search",
+        "remember_fact",
+        "forget_fact",
+        "list_calendar_events",
+        "create_calendar_event",
+    ]
     assert set(tools.TOOL_EXECUTORS) == set(names)
     for schema in tools.TOOL_SCHEMAS:
         assert schema["type"] == "function"
@@ -49,6 +56,8 @@ def test_tool_schemas_are_openai_compatible():
         "web_search": ["query"],
         "remember_fact": ["fact"],
         "forget_fact": ["keyword"],
+        "list_calendar_events": [],
+        "create_calendar_event": ["title", "start_iso"],
     }
 
 
@@ -174,6 +183,58 @@ async def test_run_tool_dispatches_each_tool_and_never_raises(fake_ddgs, monkeyp
 
     monkeypatch.setattr(tools, "web_search", explode)
     assert await tools.run_tool("web_search", {"query": "x"}) == "The web_search tool failed."
+
+
+async def test_run_tool_dispatches_calendar_tools(monkeypatch):
+    calls = []
+
+    def fake_list(date_str=None):
+        calls.append(("list", date_str))
+        return "You have nothing on your calendar for Wednesday, 30 December 2026."
+
+    def fake_create(title, start_iso, duration_minutes=30):
+        calls.append(("create", title, start_iso, duration_minutes))
+        return "Done, sir."
+
+    monkeypatch.setattr(tools.calendar_tool, "list_calendar_events", fake_list)
+    monkeypatch.setattr(tools.calendar_tool, "create_calendar_event", fake_create)
+
+    listed = "You have nothing on your calendar for Wednesday, 30 December 2026."
+    assert await tools.run_tool("list_calendar_events", {}) == listed
+    assert await tools.run_tool("list_calendar_events", {"date": "2026-12-30"}) == listed
+    assert await tools.run_tool("list_calendar_events", {"date_str": "2026-12-31"}) == listed
+    assert await tools.run_tool(
+        "create_calendar_event", {"title": "Dentist", "start_iso": "2026-12-30T15:00", "duration_minutes": 45}
+    ) == "Done, sir."
+    assert await tools.run_tool(
+        "create_calendar_event", {"title": "Call Ali", "start_iso": "2026-12-30T16:00"}
+    ) == "Done, sir."
+    assert calls == [
+        ("list", None),
+        ("list", "2026-12-30"),
+        ("list", "2026-12-31"),
+        ("create", "Dentist", "2026-12-30T15:00", 45),
+        ("create", "Call Ali", "2026-12-30T16:00", 30),
+    ]
+
+
+async def test_calendar_tools_fail_gracefully_when_unconfigured_or_broken(monkeypatch):
+    monkeypatch.delenv("GOOGLE_CALENDAR_CREDENTIALS_JSON", raising=False)
+    monkeypatch.delenv("GOOGLE_CALENDAR_ID", raising=False)
+    assert await tools.run_tool("list_calendar_events", {}) == tools.calendar_tool.NOT_CONFIGURED_MESSAGE
+    assert (
+        await tools.run_tool("create_calendar_event", {"title": "Dentist", "start_iso": "2026-12-30T15:00"})
+        == tools.calendar_tool.NOT_CONFIGURED_MESSAGE
+    )
+
+    def explode(*args, **kwargs):
+        raise RuntimeError("kaboom")
+
+    monkeypatch.setattr(tools.calendar_tool, "create_calendar_event", explode)
+    assert (
+        await tools.run_tool("create_calendar_event", {"title": "Dentist", "start_iso": "2026-12-30T15:00"})
+        == "The create_calendar_event tool failed."
+    )
 
 
 async def test_run_tool_only_forwards_expected_arguments(tmp_path, monkeypatch, fake_ddgs):

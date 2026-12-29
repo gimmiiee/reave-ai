@@ -11,7 +11,7 @@ import logging
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
-from . import memory
+from . import calendar_tool, memory
 
 logger = logging.getLogger("jarvis.tools")
 
@@ -191,6 +191,50 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "list_calendar_events",
+            "description": "List the events on the caller's Google Calendar for one day (Pakistan time, Asia/Karachi) as a short summary of event titles and start times. Use for any question about the schedule, meetings, appointments or what is on today or on a given date.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "date": {
+                        "type": "string",
+                        "description": "The day to check in YYYY-MM-DD format, for example 2026-12-30. Leave empty for today in Pakistan.",
+                    },
+                },
+                "required": [],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "create_calendar_event",
+            "description": "Add a new event to the caller's Google Calendar in Pakistan time (Asia/Karachi). Use when the caller asks to add, schedule or book a meeting, appointment or reminder with a date and time.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "title": {
+                        "type": "string",
+                        "description": "Short title for the event, for example 'Dentist appointment'.",
+                    },
+                    "start_iso": {
+                        "type": "string",
+                        "description": "Start date and time in ISO 8601 local Pakistan time (24-hour clock), for example '2026-12-30T15:00' or '2026-12-30T15:00:00+05:00'.",
+                    },
+                    "duration_minutes": {
+                        "type": "integer",
+                        "description": "How long the event lasts in minutes. Defaults to 30 when not mentioned.",
+                    },
+                },
+                "required": ["title", "start_iso"],
+                "additionalProperties": False,
+            },
+        },
+    },
 ]
 
 TOOL_EXECUTORS: dict[str, Callable[..., str]] = {
@@ -198,6 +242,8 @@ TOOL_EXECUTORS: dict[str, Callable[..., str]] = {
     "web_search": web_search,
     "remember_fact": remember_fact,
     "forget_fact": forget_fact,
+    "list_calendar_events": calendar_tool.list_calendar_events,
+    "create_calendar_event": calendar_tool.create_calendar_event,
 }
 
 
@@ -218,6 +264,16 @@ async def run_tool(name: str, arguments: dict | None = None) -> str:
             return await asyncio.to_thread(remember_fact, args.get("fact", ""))
         if name == "forget_fact":
             return await asyncio.to_thread(forget_fact, args.get("keyword", ""))
+        if name == "list_calendar_events":
+            date_value = args.get("date") if args.get("date") is not None else args.get("date_str")
+            return await asyncio.to_thread(calendar_tool.list_calendar_events, date_value)
+        if name == "create_calendar_event":
+            return await asyncio.to_thread(
+                calendar_tool.create_calendar_event,
+                args.get("title", ""),
+                args.get("start_iso", ""),
+                args.get("duration_minutes", 30),
+            )
     except Exception as exc:  # pragma: no cover - executors already catch; belt and braces
         logger.warning("Tool %s failed (%s): %s", name, exc.__class__.__name__, exc)
         return f"The {name} tool failed."

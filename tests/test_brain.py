@@ -148,6 +148,7 @@ async def test_reply_plain_and_payload_shape():
     assert payload["tool_choice"] == "auto"
     assert [tool["function"]["name"] for tool in payload["tools"]] == [
         "get_weather", "pc_command", "get_current_time", "web_search", "remember_fact", "forget_fact",
+        "list_calendar_events", "create_calendar_event",
     ]
     roles = [message["role"] for message in payload["messages"]]
     assert roles == ["system", "user", "assistant", "user"]
@@ -522,11 +523,17 @@ def test_clean_reply_removes_urls_markdown_and_raw_json():
     assert clean_reply("2026. A fine year, sir.") == "2026. A fine year, sir."
 
 
-def test_system_prompt_describes_all_six_tools():
+def test_system_prompt_describes_all_eight_tools():
     prompt = " ".join(SYSTEM_PROMPT.split())
-    for name in ("get_weather", "pc_command", "get_current_time", "web_search", "remember_fact", "forget_fact"):
+    for name in (
+        "get_weather", "pc_command", "get_current_time", "web_search", "remember_fact", "forget_fact",
+        "list_calendar_events", "create_calendar_event",
+    ):
         assert name in prompt
     assert "never speak URLs, JSON, result keys, code or markdown" in prompt
+    assert "never guess what is on their calendar" in prompt
+    assert "titles and start times only" in prompt
+    assert "duration_minutes when the caller mentions one" in prompt
 
 
 def test_system_prompt_has_caller_name_and_memory_update_rules():

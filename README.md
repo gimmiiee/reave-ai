@@ -6,7 +6,7 @@ A small, Docker-ready Python service that turns JARVIS into a real phone caller.
 - When something triggers `POST /call` (an n8n workflow, a cron job, a script), it rings **your own Linphone account**, reads the message aloud when you answer, and then stays on the line for a normal back-and-forth conversation.
 - You can also call the JARVIS account from Linphone and it answers and greets you.
 - Speech-to-text and the conversation use **Groq** (Whisper `whisper-large-v3-turbo` + `openai/gpt-oss-20b`); the voice is **Fish Audio** (`s3-pro-free`). Both APIs are called over plain HTTPS, so the container needs no microphone, sound card or PulseAudio.
-- Tools the model can use in real time: `get_weather` (Open-Meteo, Islamabad), `pc_command` (forwards a command to your Windows laptop's Local PC Bridge, the same bridge the PWA uses), `get_current_time` (date and time in Pakistan, PKT), `web_search` (live web results via `ddgs`), `remember_fact` and `forget_fact`.
+- Tools the model can use in real time: `get_weather` (Open-Meteo, Islamabad), `pc_command` (forwards a command to your Windows laptop's Local PC Bridge, the same bridge the PWA uses), `get_current_time` (date and time in Pakistan, PKT), `web_search` (live web results via `ddgs`), `remember_fact` and `forget_fact`, plus `list_calendar_events` and `create_calendar_event` for Google Calendar (service account).
 - **Persistent memory:** facts the caller asks JARVIS to remember are stored in a small SQLite database at `data/memory.db` (the `jarvis-data` volume in Docker). They are injected into the system prompt at the start of every call. On startup any old memory mentioning the "Rilman" mishearing is replaced with "The user's name is spelled Ghilman and pronounced Ghilmaan."
 
 Everything runs headless: SIP/RTP goes through PJSIP (pjsua2) with a null sound device, and audio is bridged directly as 16 kHz mono PCM.
@@ -59,7 +59,20 @@ Optional:
 # Forward laptop commands (same bridge the PWA uses). Leave unset to disable pc_command.
 PC_BRIDGE_URL=https://your-bridge-host/command
 PC_BRIDGE_KEY=your_bridge_api_key
+
+# Google Calendar via a service account. Leave unset to disable the calendar tools.
+GOOGLE_CALENDAR_ID=your-calendar-id@group.calendar.google.com
+GOOGLE_CALENDAR_CREDENTIALS_JSON=/path/inside/container/to/service-account.json
 ```
+
+### Google Calendar (optional)
+
+1. In [Google Cloud Console](https://console.cloud.google.com/), enable the **Google Calendar API** and create a **service account**.
+2. Create a JSON key for that service account and download it (mount it into the container, e.g. `./secrets/google-calendar.json:/run/secrets/google-calendar.json:ro`).
+3. In Google Calendar, share the calendar you want JARVIS to use with the service account's `client_email` and give it **Make changes to events**. Use that calendar's ID (or the service account email for its own calendar) as `GOOGLE_CALENDAR_ID`.
+4. Set `GOOGLE_CALENDAR_CREDENTIALS_JSON` to the path of the key file or to the one-line JSON itself.
+
+All calendar times use Pakistan time (`Asia/Karachi`, PKT). If the variables are missing, JARVIS simply says the calendar is not connected yet.
 
 Generate a trigger secret with `openssl rand -hex 32`. Never commit `.env`.
 
@@ -157,7 +170,7 @@ Add an **HTTP Request** node:
 2. **Outbound (`POST /call`):** JARVIS speaks `message` as soon as you answer.
 3. **Listening:** voice activity detection cuts an utterance after about `VAD_SILENCE_MS` (750 ms) of silence, so mid-sentence pauses are not treated as the end of a turn. The PCM is sent to Groq Whisper with a `prompt` name hint (`Caller name is Ghilman (pronounced Ghilmaan). Assistant name is JARVIS.`) so "Ghilman" is not misheard.
    - In speech JARVIS calls the caller "Ghilmaan" (natural pronunciation) and only spells out "G-H-I-L-M-A-N" when asked. When a remembered fact changes, he calls `forget_fact` on the old value and `remember_fact` with the new one, then confirms in one short sentence.
-4. **Thinking:** the LLM may call tools in real time - `get_weather`, `pc_command`, `get_current_time`, `web_search`, `remember_fact` or `forget_fact` - for up to 3 tool rounds per turn, then answers in plain prose. JARVIS waits quietly and goes straight into the actual reply. Optionally set `ACK_ENABLED=true` and, if thinking takes longer than `ACK_DELAY_MS` / `FILLER_DELAY_MS`, he plays two pre-rendered phrases ("Yes, sir." then "One moment, sir.") from the cache in `/app/data` so the line never goes quiet.
+4. **Thinking:** the LLM may call tools in real time - `get_weather`, `pc_command`, `get_current_time`, `web_search`, `remember_fact`, `forget_fact`, `list_calendar_events` or `create_calendar_event` - for up to 3 tool rounds per turn, then answers in plain prose. JARVIS waits quietly and goes straight into the actual reply. Optionally set `ACK_ENABLED=true` and, if thinking takes longer than `ACK_DELAY_MS` / `FILLER_DELAY_MS`, he plays two pre-rendered phrases ("Yes, sir." then "One moment, sir.") from the cache in `/app/data` so the line never goes quiet.
 5. **Speaking:** the reply (1-2 short sentences) is cleaned so no markdown, URLs or raw JSON can be spoken, then synthesised by Fish Audio, converted to 16 kHz PCM by ffmpeg and streamed into the call.
 6. **Barge-in:** if you start talking while JARVIS is speaking (600 ms of speech), playback stops and what you said is treated as the next question.
 7. **Errors:** a tool/API failure is spoken as a short apology and is not remembered in the conversation history. The call stays up. The call ends automatically after `MAX_CALL_MINUTES` (30) or when either side hangs up.
@@ -197,6 +210,8 @@ History keeps the last `MAX_HISTORY_MESSAGES` (16) messages per call. The only t
 | `TRIGGER_SECRET` | - | Required; checked against `X-Trigger-Secret` |
 | `HTTP_HOST` / `HTTP_PORT` | `0.0.0.0` / `8080` | |
 | `PC_BRIDGE_URL` / `PC_BRIDGE_KEY` | unset | Optional laptop bridge |
+| `GOOGLE_CALENDAR_CREDENTIALS_JSON` | unset | Service-account key JSON (one line) or path to the key file; optional |
+| `GOOGLE_CALENDAR_ID` | unset | Calendar to read and add events to (share it with the service account email); optional |
 | `GREETING` | `JARVIS here, sir. How may I help?` | First line on inbound calls |
 | `ACK_ENABLED` | `false` | Set `true` to play the pre-cached "Yes, sir." / "One moment, sir." while thinking |
 | `ACK_DELAY_MS` / `FILLER_DELAY_MS` | `250` / `1100` | When the cached phrases start |
@@ -272,8 +287,9 @@ sip-agent/
     sip_client.py  pjsua2 wrapper (the only module that imports pjsua2)
     agent.py       CallSession: greeting, VAD listen, reply, barge-in, hang-up rules
     brain.py       Groq Whisper + chat + the tool-calling loop (weather, laptop, local tools)
-    tools.py       OpenAI tool schemas + executors: get_current_time, web_search, remember_fact, forget_fact
+    tools.py       OpenAI tool schemas + executors: get_current_time, web_search, remember_fact, forget_fact, calendar
     memory.py      SQLite long-term memory at data/memory.db (save/list/delete/format for prompt)
+    calendar_tool.py  Google Calendar via service account: list_calendar_events, create_calendar_event (Asia/Karachi)
     tts.py         Fish Audio client and on-disk phrase cache
     audio.py       16 kHz frame buffer bridging the SIP audio port and the call session
     vad.py         energy VAD with adaptive noise floor
