@@ -154,7 +154,7 @@ Add an **HTTP Request** node:
 
 1. **Inbound (you call JARVIS):** the call is answered immediately, JARVIS speaks `GREETING` (`JARVIS here, sir. How may I help?`) from the startup phrase cache, so answering never waits for a live Fish Audio request. A second simultaneous call gets "486 Busy Here".
 2. **Outbound (`POST /call`):** JARVIS speaks `message` as soon as you answer.
-3. **Listening:** voice activity detection cuts an utterance after about `VAD_SILENCE_MS` (400 ms) of silence. The PCM is sent to Groq Whisper.
+3. **Listening:** voice activity detection cuts an utterance after about `VAD_SILENCE_MS` (750 ms) of silence, so mid-sentence pauses are not treated as the end of a turn. The PCM is sent to Groq Whisper.
 4. **Thinking:** the LLM may call `get_weather` or `pc_command`. JARVIS waits quietly and goes straight into the actual reply. Optionally set `ACK_ENABLED=true` and, if thinking takes longer than `ACK_DELAY_MS` / `FILLER_DELAY_MS`, he plays two pre-rendered phrases ("Yes, sir." then "One moment, sir.") from the cache in `/app/data` so the line never goes quiet.
 5. **Speaking:** the reply (1-2 short sentences) is synthesised by Fish Audio, converted to 16 kHz PCM by ffmpeg and streamed into the call.
 6. **Barge-in:** if you start talking while JARVIS is speaking (600 ms of speech), playback stops and what you said is treated as the next question.
@@ -199,7 +199,7 @@ History keeps the last `MAX_HISTORY_MESSAGES` (16) messages per call; nothing is
 | `ACK_ENABLED` | `false` | Set `true` to play the pre-cached "Yes, sir." / "One moment, sir." while thinking |
 | `ACK_DELAY_MS` / `FILLER_DELAY_MS` | `250` / `1100` | When the cached phrases start |
 | `BARGE_IN` / `BARGE_IN_MS` | `true` / `600` | Interrupting JARVIS by speaking |
-| `VAD_SILENCE_MS` | `400` | End-of-utterance silence |
+| `VAD_SILENCE_MS` | `750` | End-of-utterance silence |
 | `VAD_MIN_SPEECH_MS` | `250` | Shorter sounds are ignored |
 | `VAD_MAX_UTTERANCE_S` | `25` | Hard cut-off for one utterance |
 | `VAD_MIN_THRESHOLD_DB` / `VAD_NOISE_MARGIN_DB` | `-46` / `7` | VAD sensitivity; the noise floor adapts during a call |

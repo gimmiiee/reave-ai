@@ -107,7 +107,7 @@ class Settings:
     filler_delay_s: float = 1.1
     barge_in: bool = True
     barge_in_ms: int = 600
-    vad_silence_ms: int = 400
+    vad_silence_ms: int = 750
     vad_min_speech_ms: int = 250
     vad_max_utterance_s: float = 25.0
     vad_min_threshold_db: float = -46.0
@@ -189,7 +189,7 @@ class Settings:
             filler_delay_s=_number(env, "FILLER_DELAY_MS", 1100, int, 100, 15000) / 1000.0,
             barge_in=_bool(env, "BARGE_IN", True),
             barge_in_ms=_number(env, "BARGE_IN_MS", 600, int, 200, 3000),
-            vad_silence_ms=_number(env, "VAD_SILENCE_MS", 400, int, 100, 3000),
+            vad_silence_ms=_number(env, "VAD_SILENCE_MS", 750, int, 100, 3000),
             vad_min_speech_ms=_number(env, "VAD_MIN_SPEECH_MS", 250, int, 40, 3000),
             vad_max_utterance_s=_number(env, "VAD_MAX_UTTERANCE_S", 25.0, float, 3.0, 120.0),
             vad_min_threshold_db=_number(env, "VAD_MIN_THRESHOLD_DB", -46.0, float, -80.0, -10.0),

@@ -20,7 +20,9 @@ def test_settings_from_env_defaults():
     assert settings.groq_chat_model == "openai/gpt-oss-120b"
     assert settings.groq_stt_model == "whisper-large-v3-turbo"
     assert settings.http_port == 8080
-    assert settings.vad_silence_ms == 400
+    assert settings.vad_silence_ms == 750
+    assert settings.barge_in is True
+    assert "barge_in=on" in settings.describe()
     assert settings.ack_enabled is False
     assert "ack=off" in settings.describe()
     assert settings.ack_delay_s == pytest.approx(0.25)
@@ -41,6 +43,11 @@ def test_missing_required_variable_is_reported(name):
 def test_user_uri_shorthand_gets_domain():
     settings = make_settings(USER_SIP_URI="owner")
     assert settings.user_sip_uri == "sip:owner@sip.linphone.org"
+
+
+def test_vad_silence_is_configurable_from_env():
+    assert make_settings(VAD_SILENCE_MS="1200").vad_silence_ms == 1200
+    assert make_settings(VAD_SILENCE_MS="400").vad_silence_ms == 400
 
 
 def test_tcp_and_udp_ports():

@@ -11,6 +11,7 @@ from app.brain import (
     ISLAMABAD_LAT,
     ISLAMABAD_LON,
     MAX_TOOL_ROUNDS,
+    SYSTEM_PROMPT,
     JarvisBrain,
     clean_reply,
     normalize_pc_command,
@@ -382,6 +383,20 @@ async def test_pc_command_reads_text_plain_responses():
     result = await brain.run_tool("pc_command", {"action": "status"})
     assert result["ok"] is True
     assert result["message"] == "Bridge is online and ready."
+
+
+def test_system_prompt_is_tuned_for_short_spoken_phone_replies():
+    prompt = " ".join(SYSTEM_PROMPT.split())
+    assert "Respond in 1 to 2 short, crisp, natural sentences" in prompt
+    for required in (
+        "Never output markdown",
+        "asterisks",
+        "bullet points",
+        "emojis",
+        "calm, dry, loyal JARVIS tone",
+        "filler phrases",
+    ):
+        assert required in prompt
 
 
 async def test_unknown_tool_returns_error():
