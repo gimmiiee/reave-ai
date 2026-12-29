@@ -33,6 +33,30 @@ STATE_SPEAKING = "speaking"
 STATE_ENDED = "ended"
 
 
+def outbound_reminder_context(reminder_message: str, opener_text: str) -> str:
+    """The note an outbound reminder call starts its history with.
+
+    It states plainly why the call was placed and what JARVIS already said, so questions like
+    "why did you call?" or "did I tell you something?" are answered from the conversation itself
+    instead of the model checking the reminder list and claiming it does not recall.
+    """
+    reminder = " ".join(str(reminder_message or "").split())
+    opener = " ".join(str(opener_text or "").split())
+    return (
+        f"You placed this outbound call to remind Ghilmaan about: '{reminder}'. "
+        f"You already opened the call by saying: '{opener}'."
+    )
+
+
+def outbound_call_context(opener_text: str) -> str:
+    """The note any other outbound call (POST /call and similar) starts its history with."""
+    opener = " ".join(str(opener_text or "").split())
+    return (
+        f"You placed this outbound call yourself and opened it by saying: '{opener}'. "
+        "The caller is answering you now, so carry on the conversation naturally."
+    )
+
+
 class _Turn:
     """Cancellation flag shared with the filler task."""
 
@@ -53,6 +77,7 @@ class CallSession:
         bridge: AudioBridge,
         direction: str = "inbound",
         initial_message: str = "",
+        reminder_message: str = "",
         on_hangup: Callable[[], Awaitable[None] | None] | None = None,
         frame_interval: float = 0.02,
         clock: Callable[[], float] | None = None,
@@ -64,6 +89,8 @@ class CallSession:
         self._bridge = bridge
         self.direction = direction
         self.initial_message = (initial_message or "").strip()
+        # Original reminder text for proactive reminder calls; empty for every other call.
+        self.reminder_message = " ".join(str(reminder_message or "").split())
         self._on_hangup = on_hangup
         self._frame_interval = frame_interval
         self._clock = clock or time.monotonic
@@ -87,8 +114,6 @@ class CallSession:
         self._finished = asyncio.Event()
         # Long-term memories are read once at call start and injected into the system prompt.
         self._memory_context = ""
-        # For outbound calls, a short note about the opening line already spoken (lets callers snooze replies).
-        self._call_context = ""
 
     # ------------------------------------------------------------------ public API
     @property
@@ -213,13 +238,7 @@ class CallSession:
             cache_key = "greeting" if greeting == self._settings.greeting else None
             await self._speak(greeting, allow_barge=True, cache_key=cache_key)
             if self.direction == "outbound" and self.initial_message and not self._stop.is_set():
-                # Keep our own opening line so replies like "snooze it 10 minutes" or "got it, thanks"
-                # have context, and tell the model the call is already under way.
-                self.history.append({"role": "assistant", "content": greeting})
-                self._call_context = (
-                    "OUTBOUND CALL: you placed this call yourself and opened it by saying: "
-                    f"\"{greeting}\". The caller is answering you now, so carry on the conversation naturally."
-                )
+                self._inject_outbound_context(greeting)
 
         while not self._stop.is_set():
             if self._timed_out():
@@ -235,6 +254,22 @@ class CallSession:
             except Exception:  # pragma: no cover - defensive; keep the call alive
                 logger.exception("Turn failed unexpectedly")
                 self._flush_input()
+
+    def _inject_outbound_context(self, greeting: str) -> None:
+        """Seed an outbound call's history with why it was placed and the opening line already spoken.
+
+        A reminder call gets a system note naming the exact reminder message (and the opener that was
+        actually spoken); any other outbound call gets a generic note about the opener. The opener is
+        also kept as an assistant turn, so replies like "snooze it 10 minutes" or "why did you call?"
+        have full context from the very first thing the caller says.
+        """
+        note = (
+            outbound_reminder_context(self.reminder_message, greeting)
+            if self.reminder_message
+            else outbound_call_context(greeting)
+        )
+        self.history.append({"role": "system", "content": note})
+        self.history.append({"role": "assistant", "content": greeting})
 
     async def _listen(self) -> Utterance | None:
         self._set_state(STATE_LISTENING)
@@ -272,7 +307,7 @@ class CallSession:
             # Memories gathered at call start ride along in the system prompt; the brain runs
             # any tool calls (up to three rounds) and returns the final spoken line.
             reply = await self._brain.reply(
-                [dict(item) for item in self.history], text, memory_context=self._prompt_context()
+                [dict(item) for item in self.history], text, memory_context=self._memory_context
             )
             # Last line of defence before TTS: strip markdown, URLs and raw JSON from whatever
             # comes back, so only plain speakable prose is ever voiced.
@@ -327,17 +362,16 @@ class CallSession:
         else:
             self._flush_input()
 
-    def _prompt_context(self) -> str:
-        """Memories from call start, plus for outbound calls a note about the opening line already spoken."""
-        parts = [part for part in (self._memory_context, self._call_context) if part]
-        return "\n\n".join(parts)
-
     def _remember(self, user_text: str, reply: str) -> None:
         self.history.append({"role": "user", "content": user_text})
         self.history.append({"role": "assistant", "content": reply})
         limit = max(2, int(self._settings.max_history_messages))
-        if len(self.history) > limit:
-            self.history = self.history[-limit:]
+        # Call-level system notes (why this outbound call was placed) stay pinned at the front;
+        # only the back-and-forth is trimmed to MAX_HISTORY_MESSAGES, so JARVIS never forgets the
+        # reason for the call on a long conversation.
+        notes = [item for item in self.history if item.get("role") == "system"]
+        turns = [item for item in self.history if item.get("role") != "system"]
+        self.history = notes + turns[-limit:]
         self.transcript.append((user_text, reply))
 
     async def _run_fillers(self, turn: _Turn) -> None:

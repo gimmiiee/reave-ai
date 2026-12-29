@@ -364,7 +364,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "set_reminder",
-            "description": "Set a proactive reminder: when it is due, JARVIS will call the caller's phone and remind them. The reminder time must be an ISO 8601 timestamp in Pakistan time (Asia/Karachi). If the caller gives a relative time like 'in 5 minutes' or 'tonight at 10', always call get_current_time first and work out the exact date and time before calling this tool.",
+            "description": "Set a proactive reminder: when it is due, JARVIS will call the caller's phone and remind them. The reminder time must be an ISO 8601 timestamp in Pakistan time (Asia/Karachi). If the caller gives a relative time like 'in 5 minutes' or 'tonight at 10', work out the exact date and time from the current Pakistan date and time already given in the system prompt; do not call get_current_time first.",
             "parameters": {
                 "type": "object",
                 "properties": {

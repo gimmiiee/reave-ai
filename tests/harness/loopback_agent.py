@@ -26,7 +26,7 @@ ROOT = os.path.dirname(os.path.dirname(HERE))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from app.agent import CallSession  # noqa: E402
+from app.agent import CallSession, outbound_call_context  # noqa: E402
 from app.config import Settings  # noqa: E402
 from app.sip_client import SipClient  # noqa: E402
 
@@ -64,7 +64,7 @@ class FakeBrain:
         self.transcribe_calls.append(len(pcm))
         return "hello jarvis"
 
-    async def reply(self, history: list[dict], text: str) -> str:
+    async def reply(self, history: list[dict], text: str, *, memory_context: str = "") -> str:
         self.reply_calls.append(text)
         return REPLY
 
@@ -113,10 +113,11 @@ async def run_scenario(mode: str) -> bool:
     tts, brain, phrases = FakeTTS(), FakeBrain(), FakePhrases()
     box: dict = {}
 
-    def session_factory(*, bridge, direction, initial_message, on_hangup):
+    def session_factory(*, bridge, direction, initial_message, reminder_message="", on_hangup):
         session = CallSession(
             settings=settings, brain=brain, tts=tts, phrases=phrases, bridge=bridge,
-            direction=direction, initial_message=initial_message, on_hangup=on_hangup,
+            direction=direction, initial_message=initial_message, reminder_message=reminder_message,
+            on_hangup=on_hangup,
         )
         box["session"] = session
         return session
@@ -169,14 +170,22 @@ async def run_scenario(mode: str) -> bool:
             ok = False
         else:
             expected_first = GREETING if mode == "inbound" else INITIAL
+            expected_history = [
+                {"role": "user", "content": "hello jarvis"},
+                {"role": "assistant", "content": REPLY},
+            ]
+            if mode == "outbound":
+                # Outbound calls start their history with the note about why we called and the opener.
+                expected_history = [
+                    {"role": "system", "content": outbound_call_context(INITIAL)},
+                    {"role": "assistant", "content": INITIAL},
+                    *expected_history,
+                ]
             checks = {
                 "first line": len(tts.calls) >= 2 and tts.calls[0] == expected_first and tts.calls[1] == REPLY,
                 "direction": session.direction == mode,
                 "transcript": brain.reply_calls == ["hello jarvis"],
-                "history": session.history == [
-                    {"role": "user", "content": "hello jarvis"},
-                    {"role": "assistant", "content": REPLY},
-                ],
+                "history": session.history == expected_history,
                 "session ended": session.state == "ended" and not session.active,
             }
             for name, passed in checks.items():

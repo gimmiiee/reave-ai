@@ -138,7 +138,9 @@ class ReminderScheduler:
 
         target = str(getattr(self._settings, "target_sip_uri", "") or DEFAULT_TARGET_SIP_URI)
         try:
-            self._sip.place_call(target, opener)
+            # The opener is what gets spoken; the original reminder text rides along so the call's
+            # conversation history can state exactly what JARVIS is reminding Ghilmaan about.
+            self._sip.place_call(target, opener, reminder=message)
         except Exception as exc:
             logger.warning(
                 "Could not place the call for reminder %s (%s): %s", reminder_id, exc.__class__.__name__, exc

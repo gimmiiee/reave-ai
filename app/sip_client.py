@@ -64,12 +64,15 @@ class _BridgePort(pj.AudioMediaPort):
 class _Call(pj.Call):
     """One INVITE session (inbound or outbound) plus its audio port and conversation session."""
 
-    def __init__(self, client: "SipClient", account: "_Account", call_id: int, direction: str, message: str = "") -> None:
+    def __init__(
+        self, client: "SipClient", account: "_Account", call_id: int, direction: str, message: str = "", reminder: str = ""
+    ) -> None:
         super().__init__(account, call_id)
         self._client = client
         self._account = account  # keep the account wrapper alive as long as calls exist
         self.direction = direction
         self.message = message
+        self.reminder = reminder  # original reminder text when this is a proactive reminder call
         self.bridge = AudioBridge()
         self.port: _BridgePort | None = None
         self.session: Any = None
@@ -239,8 +242,12 @@ class SipClient:
     def wait_registered(self, timeout: float = 0.0) -> bool:
         return self._registered.wait(timeout) if timeout > 0 else self.registered
 
-    def place_call(self, uri: str, message: str = "") -> None:
-        """Ask for an outbound call. Raises SipError when the agent cannot call right now."""
+    def place_call(self, uri: str, message: str = "", *, reminder: str = "") -> None:
+        """Ask for an outbound call. Raises SipError when the agent cannot call right now.
+
+        `message` is spoken as soon as the call connects. `reminder` is the original reminder text
+        for a proactive reminder call, so the conversation can be told exactly why it called.
+        """
         if self._closing or self._thread is None or not self._thread.is_alive():
             raise SipError("The SIP client is not running.")
         if not self.registered:
@@ -251,7 +258,7 @@ class SipClient:
                 raise SipError("Another call is already in progress.")
             self._reserved = True
         logger.info("Outbound call requested to %s", uri)
-        self._commands.put(lambda: self._start_outbound(uri, message))
+        self._commands.put(lambda: self._start_outbound(uri, message, reminder))
 
     def hangup(self) -> None:
         """Hang up the active call, if any."""
@@ -425,14 +432,14 @@ class SipClient:
                 self._calls.append(declined)
             self._schedule_media_release(declined)
 
-    def _start_outbound(self, uri: str, message: str) -> None:
+    def _start_outbound(self, uri: str, message: str, reminder: str = "") -> None:
         with self._lock:
             self._reserved = False
             current = self._current
             if self._closing or self._acc is None or (current is not None and not current.ended):
                 logger.warning("Ignoring outbound call request: agent is busy or shutting down")
                 return
-        call = _Call(self, self._acc, pj.PJSUA_INVALID_ID, "outbound", message=message)
+        call = _Call(self, self._acc, pj.PJSUA_INVALID_ID, "outbound", message=message, reminder=reminder)
         with self._lock:
             self._calls.append(call)
             self._current = call
@@ -511,6 +518,7 @@ class SipClient:
                     bridge=call.bridge,
                     direction=call.direction,
                     initial_message=call.message,
+                    reminder_message=call.reminder,
                     on_hangup=self._hangup_callback(call),
                 )
             except Exception:

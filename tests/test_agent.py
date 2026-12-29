@@ -12,6 +12,8 @@ from app.agent import (
     STATE_THINKING,
     TURN_ERROR_TEXT,
     CallSession,
+    outbound_call_context,
+    outbound_reminder_context,
 )
 from app.audio import FRAME_BYTES, AudioBridge
 from app.brain import FALLBACK_REPLY, BrainError
@@ -119,7 +121,10 @@ class Harness:
 
     FRAME_INTERVAL = 0.004
 
-    def __init__(self, settings, brain, tts, phrases=None, *, direction="inbound", initial_message="", clock=None) -> None:
+    def __init__(
+        self, settings, brain, tts, phrases=None, *, direction="inbound", initial_message="",
+        reminder_message="", clock=None,
+    ) -> None:
         self.brain = brain
         self.tts = tts
         self.bridge = AudioBridge()
@@ -133,6 +138,7 @@ class Harness:
             bridge=self.bridge,
             direction=direction,
             initial_message=initial_message,
+            reminder_message=reminder_message,
             on_hangup=self._on_hangup,
             frame_interval=self.FRAME_INTERVAL,
             clock=clock,
@@ -612,7 +618,11 @@ async def test_outbound_opener_is_kept_as_context_for_the_callers_reply():
     await h.start()
     assert await h.wait_listening()
     assert tts.calls == [opener]  # the LLM-written opener is spoken first via TTS
-    assert h.session.history == [{"role": "assistant", "content": opener}]
+    note = outbound_call_context(opener)
+    assert h.session.history == [
+        {"role": "system", "content": note},
+        {"role": "assistant", "content": opener},
+    ]
 
     await h.say(speech(0.3))
     assert await wait_until(lambda: TAG_REPLY in h.tags(), 4.0)
@@ -621,15 +631,91 @@ async def test_outbound_opener_is_kept_as_context_for_the_callers_reply():
 
     history_for_reply, text_for_reply = brain.reply_calls[0]
     assert text_for_reply == "snooze it 10 minutes"
-    assert history_for_reply == [{"role": "assistant", "content": opener}]
-    assert "OUTBOUND CALL" in brain.memory_contexts[0]
-    assert opener in brain.memory_contexts[0]
+    assert history_for_reply == [
+        {"role": "system", "content": note},
+        {"role": "assistant", "content": opener},
+    ]
+    assert brain.memory_contexts == [""]  # the call context lives in history, not in memories
     assert h.session.history == [
+        {"role": "system", "content": note},
         {"role": "assistant", "content": opener},
         {"role": "user", "content": "snooze it 10 minutes"},
         {"role": "assistant", "content": reply},
     ]
     assert h.session.transcript == [("snooze it 10 minutes", reply)]
+
+
+async def test_outbound_reminder_call_starts_with_the_exact_reminder_note():
+    settings = fast_settings()
+    reminder = "take your medicine"
+    opener = "Hey Ghilmaan, just a quick nudge to take your medicine."
+    reply = "I called to remind you about your medicine, Ghilmaan, because you asked me to."
+    tts = FakeTTS(seconds=0.25, tags={opener: TAG_GREETING, reply: TAG_REPLY})
+    brain = FakeBrain(transcripts=["why did you call?"], replies=[reply])
+    h = Harness(
+        settings, brain, tts, direction="outbound", initial_message=opener, reminder_message=reminder
+    )
+    await h.start()
+    assert await h.wait_listening()
+    assert tts.calls == [opener]  # the opener is still the first and only line spoken
+
+    expected_note = (
+        "You placed this outbound call to remind Ghilmaan about: 'take your medicine'. "
+        f"You already opened the call by saying: '{opener}'."
+    )
+    assert outbound_reminder_context(reminder, opener) == expected_note
+    assert h.session.history == [
+        {"role": "system", "content": expected_note},
+        {"role": "assistant", "content": opener},
+    ]
+
+    await h.say(speech(0.3))
+    assert await wait_until(lambda: TAG_REPLY in h.tags(), 4.0)
+    assert await h.wait_listening()
+    await h.stop()
+
+    history_for_reply, text_for_reply = brain.reply_calls[0]
+    assert text_for_reply == "why did you call?"
+    # The model sees the reminder note and the opener before the caller's first question.
+    assert history_for_reply == [
+        {"role": "system", "content": expected_note},
+        {"role": "assistant", "content": opener},
+    ]
+    assert h.session.history[0] == {"role": "system", "content": expected_note}
+    assert h.session.history[-2:] == [
+        {"role": "user", "content": "why did you call?"},
+        {"role": "assistant", "content": reply},
+    ]
+    assert brain.memory_contexts == [""]
+
+
+async def test_outbound_reminder_note_survives_history_trimming():
+    settings = fast_settings(MAX_HISTORY_MESSAGES="2")
+    reminder = "call Ali"
+    opener = "Hey Ghilmaan, quick nudge to call Ali."
+    tts = FakeTTS(seconds=0.2, tags={opener: TAG_GREETING, "A1": TAG_REPLY, "A2": TAG_REPLY_2})
+    brain = FakeBrain(transcripts=["Q1", "Q2"], replies=["A1", "A2"])
+    h = Harness(
+        settings, brain, tts, direction="outbound", initial_message=opener, reminder_message=reminder
+    )
+    await h.start()
+    assert await h.wait_listening()
+    await h.say(speech(0.3))
+    assert await wait_until(lambda: TAG_REPLY in h.tags(), 4.0)
+    assert await h.wait_listening()
+    await h.say(speech(0.3))
+    assert await wait_until(lambda: TAG_REPLY_2 in h.tags(), 4.0)
+    assert await h.wait_listening()
+    await h.stop()
+
+    note = outbound_reminder_context(reminder, opener)
+    # Only the back-and-forth is trimmed; the reason for the call stays pinned at the front.
+    assert h.session.history == [
+        {"role": "system", "content": note},
+        {"role": "user", "content": "Q2"},
+        {"role": "assistant", "content": "A2"},
+    ]
+    assert brain.reply_calls[1][0][0] == {"role": "system", "content": note}
 
 
 async def test_inbound_greeting_is_not_treated_as_an_outbound_opener():

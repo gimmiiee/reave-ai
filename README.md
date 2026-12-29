@@ -181,9 +181,13 @@ Add an **HTTP Request** node:
 
 History keeps the last `MAX_HISTORY_MESSAGES` (16) messages per call. The only things that carry over between calls are the facts stored in `data/memory.db` (table `memories`, written by `remember_fact` and removed by `forget_fact`) and pending reminders (table `reminders`); delete that file or the `jarvis-data` volume to wipe them.
 
+### Groq rate limits
+
+Every Groq request (speech recognition, chat and the reminder opener) goes through one wrapper that retries once on a 429 rate limit after a 1.5 second pause (server errors and network blips get a shorter 0.8 second pause). If the retry is rate-limited too, the request gives up politely: a chat turn speaks the short apology, and a reminder call falls back to the plain opener.
+
 ## 7. Proactive reminders
 
-Ask JARVIS during a call to remind you about something - "remind me to take my medicine at 9:30 tonight", "remind me in 5 minutes to check the oven", "snooze it 10 minutes". For relative or vague times ("in 5 minutes", "in an hour", "tonight at 10", "tomorrow at 8") the model always calls `get_current_time` first and then `set_reminder` with an ISO 8601 timestamp in Pakistan time (PKT). "Tonight at 10" means 10 PM PKT today, or tomorrow if it is already past 10 PM. JARVIS replies with a short confirmation such as "Reminder set for 9:30 PM."
+Ask JARVIS during a call to remind you about something - "remind me to take my medicine at 9:30 tonight", "remind me in 5 minutes to check the oven", "snooze it 10 minutes". The system prompt carries the current date and time in Pakistan (PKT) on every turn under `CURRENT DATE AND TIME`, so the model works out relative or vague times ("in 5 minutes", "in an hour", "tonight at 10", "tomorrow at 8") directly and calls `set_reminder` with an ISO 8601 timestamp in PKT - no extra `get_current_time` round, which keeps Groq request counts (and 429 rate limits) down. `get_current_time` stays available for when the caller explicitly asks for the clock. "Tonight at 10" means 10 PM PKT today, or tomorrow if it is already past 10 PM. JARVIS replies with a short confirmation such as "Reminder set for 9:30 PM."
 
 Reminders are stored in the `reminders` table of the same `data/memory.db` (`id`, `message`, `trigger_at_iso`, `done`, `created_at`) and are listed soonest first.
 
@@ -192,6 +196,7 @@ Every 30 seconds the scheduler checks for due reminders:
 - If a call is already active, or the SIP account is not registered yet, it leaves the reminder pending and tries again on the next tick.
 - Otherwise it marks the reminder done **first** (so a reminder can never ring twice), asks Groq for a casual, varied one-sentence opener - for example "Hey Ghilmaan, just a quick nudge to take your medicine." - and dials `TARGET_SIP_URI`.
 - When you answer, JARVIS speaks that opener through Fish Audio TTS, then stays on the line and treats the call like any other: saying "snooze it 10 minutes" sets a fresh reminder for now plus that delay with the same message, and "got it, thanks" just ends the call.
+- The call's conversation history starts with a system note: "You placed this outbound call to remind Ghilmaan about: '<reminder message>'. You already opened the call by saying: '<opener>'." (followed by the opener as an assistant turn). That note stays pinned even when old turns are trimmed, so "why did you call?" or "did I tell you something?" is answered from the call itself instead of re-reading `list_reminders`.
 - If Groq is unreachable the opener falls back to "Hey Ghilmaan, just a quick nudge: <message>."
 - One reminder is dispatched per tick, the soonest due one first.
 

@@ -245,6 +245,7 @@ async def test_reply_stops_offering_tools_on_the_final_round():
 
 async def test_reply_retries_once_on_server_error(monkeypatch):
     calls = []
+    sleeps: list[float] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         calls.append(request)
@@ -254,13 +255,104 @@ async def test_reply_retries_once_on_server_error(monkeypatch):
 
     import app.brain as brain_module
 
-    async def fast_sleep(_seconds: float) -> None:
-        return None
+    async def fast_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
 
     monkeypatch.setattr(brain_module.asyncio, "sleep", fast_sleep)
     brain = make_brain(handler)
     assert await brain.reply([], "hello") == "Back online, sir."
     assert len(calls) == 2
+    assert sleeps == [brain_module.RETRY_DELAY_SECONDS] == [0.8]
+
+
+async def test_reply_retries_once_on_rate_limit_after_one_and_a_half_seconds(monkeypatch):
+    calls = []
+    sleeps: list[float] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        if len(calls) == 1:
+            return httpx.Response(429, json={"error": {"message": "Rate limit reached"}})
+        return chat_response("Back after the pause, sir.")
+
+    import app.brain as brain_module
+
+    async def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+
+    monkeypatch.setattr(brain_module.asyncio, "sleep", fake_sleep)
+    assert brain_module.RATE_LIMIT_RETRY_SECONDS == 1.5
+    brain = make_brain(handler)
+    assert await brain.reply([], "hello") == "Back after the pause, sir."
+    assert len(calls) == 2  # one retry, no more
+    assert sleeps == [1.5]
+
+
+async def test_reminder_opener_retries_once_on_rate_limit_then_uses_the_llm_line(monkeypatch):
+    calls = []
+    sleeps: list[float] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(json.loads(request.content))
+        if len(calls) == 1:
+            return httpx.Response(429, json={"error": {"message": "Rate limit reached"}})
+        return chat_response("Hey Ghilmaan, time to take your medicine.")
+
+    import app.brain as brain_module
+
+    async def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+
+    monkeypatch.setattr(brain_module.asyncio, "sleep", fake_sleep)
+    brain = make_brain(handler)
+    opener = await brain.compose_reminder_opener("take your medicine", now=REMINDER_NOW)
+    assert opener == "Hey Ghilmaan, time to take your medicine."
+    assert len(calls) == 2
+    assert sleeps == [1.5]
+
+
+async def test_reminder_opener_falls_back_after_two_rate_limits(monkeypatch):
+    calls = []
+    sleeps: list[float] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        return httpx.Response(429, json={"error": {"message": "Rate limit reached"}})
+
+    import app.brain as brain_module
+
+    async def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+
+    monkeypatch.setattr(brain_module.asyncio, "sleep", fake_sleep)
+    brain = make_brain(handler)
+    opener = await brain.compose_reminder_opener("take your medicine", now=REMINDER_NOW)
+    assert opener == reminder_fallback_opener("take your medicine")
+    assert len(calls) == 2  # one attempt plus exactly one retry
+    assert sleeps == [1.5]
+
+
+async def test_transcription_also_waits_and_retries_once_on_rate_limit(monkeypatch):
+    calls = []
+    sleeps: list[float] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        if len(calls) == 1:
+            return httpx.Response(429, json={"error": {"message": "Rate limit reached"}})
+        return httpx.Response(200, json={"text": " hello jarvis "})
+
+    import app.brain as brain_module
+
+    async def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+
+    monkeypatch.setattr(brain_module.asyncio, "sleep", fake_sleep)
+    brain = make_brain(handler)
+    assert await brain.transcribe(b"\x00\x00" * 160) == "hello jarvis"
+    assert len(calls) == 2
+    assert calls[0].url.path == calls[1].url.path == "/openai/v1/audio/transcriptions"
+    assert sleeps == [1.5]
 
 
 async def test_reply_rate_limit_twice_raises_brain_error(monkeypatch):
@@ -433,8 +525,10 @@ async def test_memory_context_is_injected_into_the_system_prompt():
     system = seen[0]["messages"][0]["content"]
     assert system.startswith(SYSTEM_PROMPT)
     assert context in system
-    assert "Current date and time at the agent's location:" in system
-    assert system.index(context) < system.index("Current date and time")
+    section = "\n\nCURRENT DATE AND TIME\n"
+    assert section in system
+    assert "Current date and time in Pakistan is Monday, 28 December 2026, 2:30 PM PKT." in system
+    assert system.index(context) < system.index(section)
     roles = [message["role"] for message in seen[0]["messages"]]
     assert roles == ["system", "user"]
 
@@ -540,17 +634,74 @@ def test_system_prompt_describes_all_eleven_tools():
     assert "duration_minutes when the caller mentions one" in prompt
 
 
-def test_system_prompt_requires_get_current_time_for_relative_reminder_times():
+def test_system_prompt_uses_injected_pkt_time_for_relative_reminder_times():
     prompt = " ".join(SYSTEM_PROMPT.split())
-    # The explicit rule: relative/vague times must be resolved against get_current_time first.
-    assert "ALWAYS call get_current_time first" in prompt
+    # The current PKT time is injected on every turn, so relative times must not cost a tool round.
+    assert "ALWAYS call get_current_time first" not in prompt
+    assert "CURRENT DATE AND TIME section at the end of these instructions" in prompt
+    assert "do not call get_current_time first" in prompt
+    assert "The current date and time in Pakistan is already given at the end of these instructions" in prompt
     for phrase in ('"in 5 minutes"', '"in an hour"', '"tonight at 10"', '"tomorrow at 8"', '"snooze it 10 minutes"'):
         assert phrase in prompt
-    assert "never guess the current date or time" in prompt
     assert "ISO 8601 timestamp in Pakistan time" in prompt
     assert '"Tonight at 10" means 10 PM PKT today, or tomorrow if it is already past 10 PM' in prompt
     assert "set a new reminder for now plus that delay with the same reminder message" in prompt
     assert "Reminder set for 9:30 PM." in prompt
+
+
+async def test_system_prompt_carries_current_pkt_time_on_every_turn():
+    seen: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(json.loads(request.content))
+        return chat_response("Very well, sir.")
+
+    clock = {"now": datetime(2026, 12, 28, 9, 30, tzinfo=timezone.utc)}  # 2:30 PM PKT
+    brain = make_brain(handler, clock=lambda: clock["now"])
+    await brain.reply([], "remind me in 5 minutes to take my medicine")
+    clock["now"] = datetime(2026, 12, 28, 16, 30, tzinfo=timezone.utc)  # 9:30 PM PKT
+    await brain.reply([], "and one more in an hour")
+
+    first_system = seen[0]["messages"][0]["content"]
+    second_system = seen[1]["messages"][0]["content"]
+    for system in (first_system, second_system):
+        assert system.startswith(SYSTEM_PROMPT)
+        assert "CURRENT DATE AND TIME" in system
+        assert "never call get_current_time just to read the clock" in system
+    # The clock is read fresh for every model call, never frozen at startup.
+    assert "Current date and time in Pakistan is Monday, 28 December 2026, 2:30 PM PKT." in first_system
+    assert "Current date and time in Pakistan is Monday, 28 December 2026, 9:30 PM PKT." in second_system
+
+
+async def test_system_notes_in_call_history_are_merged_into_the_system_prompt():
+    seen: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(json.loads(request.content))
+        return chat_response("I called to remind you about your medicine, Ghilmaan.")
+
+    brain = make_brain(handler)
+    note = (
+        "You placed this outbound call to remind Ghilmaan about: 'take your medicine'. "
+        "You already opened the call by saying: 'Hey Ghilmaan, just a quick nudge.'"
+    )
+    history = [
+        {"role": "system", "content": note},
+        {"role": "assistant", "content": "Hey Ghilmaan, just a quick nudge."},
+    ]
+    reply = await brain.reply(history, "why did you call?")
+    assert reply == "I called to remind you about your medicine, Ghilmaan."
+    payload = seen[0]
+    # The note is sent as part of the single leading system prompt, never as a mid-chat system turn.
+    assert [message["role"] for message in payload["messages"]] == ["system", "assistant", "user"]
+    system = payload["messages"][0]["content"]
+    assert system.startswith(SYSTEM_PROMPT)
+    assert note in system
+    assert system.index(note) < system.index("\n\nCURRENT DATE AND TIME\n")
+    assert payload["messages"][1] == {"role": "assistant", "content": "Hey Ghilmaan, just a quick nudge."}
+    assert payload["messages"][2] == {"role": "user", "content": "why did you call?"}
+    # The caller's history is left untouched by the brain.
+    assert history[0] == {"role": "system", "content": note}
 
 
 # --------------------------------------------------------------------------- reminder call opener

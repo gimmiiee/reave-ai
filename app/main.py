@@ -83,7 +83,9 @@ async def run(settings: Settings) -> None:
             len(ready), len(STARTUP_PHRASES),
         )
 
-    def session_factory(*, bridge, direction: str, initial_message: str, on_hangup) -> CallSession:
+    def session_factory(
+        *, bridge, direction: str, initial_message: str, reminder_message: str = "", on_hangup
+    ) -> CallSession:
         return CallSession(
             settings=settings,
             brain=brain,
@@ -92,6 +94,7 @@ async def run(settings: Settings) -> None:
             bridge=bridge,
             direction=direction,
             initial_message=initial_message,
+            reminder_message=reminder_message,
             on_hangup=on_hangup,
         )
 
