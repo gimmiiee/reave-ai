@@ -6,7 +6,8 @@ A small, Docker-ready Python service that turns JARVIS into a real phone caller.
 - When something triggers `POST /call` (an n8n workflow, a cron job, a script), it rings **your own Linphone account**, reads the message aloud when you answer, and then stays on the line for a normal back-and-forth conversation.
 - You can also call the JARVIS account from Linphone and it answers and greets you.
 - Speech-to-text and the conversation use **Groq** (Whisper `whisper-large-v3-turbo` + `openai/gpt-oss-20b`); the voice is **Fish Audio** (`s3-pro-free`). Both APIs are called over plain HTTPS, so the container needs no microphone, sound card or PulseAudio.
-- Tools the model can use in real time: `get_weather` (Open-Meteo, Islamabad), `pc_command` (forwards a command to your Windows laptop's Local PC Bridge, the same bridge the PWA uses), `get_current_time` (date and time in Pakistan, PKT), `web_search` (live web results via `ddgs`), `remember_fact` and `forget_fact`, plus `list_calendar_events` and `create_calendar_event` for Google Calendar (service account).
+- Tools the model can use in real time: `get_weather` (Open-Meteo, Islamabad), `pc_command` (forwards a command to your Windows laptop's Local PC Bridge, the same bridge the PWA uses), `get_current_time` (date and time in Pakistan, PKT), `web_search` (live web results via `ddgs`), `remember_fact` and `forget_fact`, `list_calendar_events` and `create_calendar_event` for Google Calendar (service account), and `set_reminder`, `list_reminders` and `cancel_reminder` for proactive reminder calls.
+- **Proactive reminders:** ask JARVIS to remind you of something ("remind me to take my medicine at 9:30 tonight"). A background check every 30 seconds rings `TARGET_SIP_URI` when the time comes, opens the call with a casual line written by Groq (not a robotic "Reminder:" message), and stays on the line so you can say "snooze it 10 minutes" or "got it, thanks".
 - **Persistent memory:** facts the caller asks JARVIS to remember are stored in a small SQLite database at `data/memory.db` (the `jarvis-data` volume in Docker). They are injected into the system prompt at the start of every call. On startup any old memory mentioning the "Rilman" mishearing is replaced with "The user's name is spelled Ghilman and pronounced Ghilmaan."
 
 Everything runs headless: SIP/RTP goes through PJSIP (pjsua2) with a null sound device, and audio is bridged directly as 16 kHz mono PCM.
@@ -59,6 +60,9 @@ Optional:
 # Forward laptop commands (same bridge the PWA uses). Leave unset to disable pc_command.
 PC_BRIDGE_URL=https://your-bridge-host/command
 PC_BRIDGE_KEY=your_bridge_api_key
+
+# Who proactive reminder calls ring. Defaults to sip:ghilman@sip.linphone.org.
+TARGET_SIP_URI=sip:your_personal_username@sip.linphone.org
 
 # Google Calendar via a service account. Leave unset to disable the calendar tools.
 GOOGLE_CALENDAR_ID=your-calendar-id@group.calendar.google.com
@@ -167,15 +171,37 @@ Add an **HTTP Request** node:
 ## 6. What happens on a call
 
 1. **Inbound (you call JARVIS):** the call is answered immediately, JARVIS speaks `GREETING` (`JARVIS here, sir. How may I help?`) from the startup phrase cache, so answering never waits for a live Fish Audio request. A second simultaneous call gets "486 Busy Here".
-2. **Outbound (`POST /call`):** JARVIS speaks `message` as soon as you answer.
+2. **Outbound (`POST /call`):** JARVIS speaks `message` as soon as you answer. Proactive reminder calls work the same way, except the first line is written by Groq for that reminder (see section 7).
 3. **Listening:** voice activity detection cuts an utterance after about `VAD_SILENCE_MS` (750 ms) of silence, so mid-sentence pauses are not treated as the end of a turn. The PCM is sent to Groq Whisper with a `prompt` name hint (`Caller name is Ghilman (pronounced Ghilmaan). Assistant name is JARVIS.`) so "Ghilman" is not misheard.
    - In speech JARVIS calls the caller "Ghilmaan" (natural pronunciation) and only spells out "G-H-I-L-M-A-N" when asked. When a remembered fact changes, he calls `forget_fact` on the old value and `remember_fact` with the new one, then confirms in one short sentence.
-4. **Thinking:** the LLM may call tools in real time - `get_weather`, `pc_command`, `get_current_time`, `web_search`, `remember_fact`, `forget_fact`, `list_calendar_events` or `create_calendar_event` - for up to 3 tool rounds per turn, then answers in plain prose. JARVIS waits quietly and goes straight into the actual reply. Optionally set `ACK_ENABLED=true` and, if thinking takes longer than `ACK_DELAY_MS` / `FILLER_DELAY_MS`, he plays two pre-rendered phrases ("Yes, sir." then "One moment, sir.") from the cache in `/app/data` so the line never goes quiet.
+4. **Thinking:** the LLM may call tools in real time - `get_weather`, `pc_command`, `get_current_time`, `web_search`, `remember_fact`, `forget_fact`, `list_calendar_events`, `create_calendar_event`, `set_reminder`, `list_reminders` or `cancel_reminder` - for up to 3 tool rounds per turn, then answers in plain prose. JARVIS waits quietly and goes straight into the actual reply. Optionally set `ACK_ENABLED=true` and, if thinking takes longer than `ACK_DELAY_MS` / `FILLER_DELAY_MS`, he plays two pre-rendered phrases ("Yes, sir." then "One moment, sir.") from the cache in `/app/data` so the line never goes quiet.
 5. **Speaking:** the reply (1-2 short sentences) is cleaned so no markdown, URLs or raw JSON can be spoken, then synthesised by Fish Audio, converted to 16 kHz PCM by ffmpeg and streamed into the call.
 6. **Barge-in:** if you start talking while JARVIS is speaking (600 ms of speech), playback stops and what you said is treated as the next question.
 7. **Errors:** a tool/API failure is spoken as a short apology and is not remembered in the conversation history. The call stays up. The call ends automatically after `MAX_CALL_MINUTES` (30) or when either side hangs up.
 
-History keeps the last `MAX_HISTORY_MESSAGES` (16) messages per call. The only things that carry over between calls are the facts stored in `data/memory.db` (table `memories`, written by `remember_fact` and removed by `forget_fact`); delete that file or the `jarvis-data` volume to wipe them.
+History keeps the last `MAX_HISTORY_MESSAGES` (16) messages per call. The only things that carry over between calls are the facts stored in `data/memory.db` (table `memories`, written by `remember_fact` and removed by `forget_fact`) and pending reminders (table `reminders`); delete that file or the `jarvis-data` volume to wipe them.
+
+## 7. Proactive reminders
+
+Ask JARVIS during a call to remind you about something - "remind me to take my medicine at 9:30 tonight", "remind me in 5 minutes to check the oven", "snooze it 10 minutes". For relative or vague times ("in 5 minutes", "in an hour", "tonight at 10", "tomorrow at 8") the model always calls `get_current_time` first and then `set_reminder` with an ISO 8601 timestamp in Pakistan time (PKT). "Tonight at 10" means 10 PM PKT today, or tomorrow if it is already past 10 PM. JARVIS replies with a short confirmation such as "Reminder set for 9:30 PM."
+
+Reminders are stored in the `reminders` table of the same `data/memory.db` (`id`, `message`, `trigger_at_iso`, `done`, `created_at`) and are listed soonest first.
+
+Every 30 seconds the scheduler checks for due reminders:
+
+- If a call is already active, or the SIP account is not registered yet, it leaves the reminder pending and tries again on the next tick.
+- Otherwise it marks the reminder done **first** (so a reminder can never ring twice), asks Groq for a casual, varied one-sentence opener - for example "Hey Ghilmaan, just a quick nudge to take your medicine." - and dials `TARGET_SIP_URI`.
+- When you answer, JARVIS speaks that opener through Fish Audio TTS, then stays on the line and treats the call like any other: saying "snooze it 10 minutes" sets a fresh reminder for now plus that delay with the same message, and "got it, thanks" just ends the call.
+- If Groq is unreachable the opener falls back to "Hey Ghilmaan, just a quick nudge: <message>."
+- One reminder is dispatched per tick, the soonest due one first.
+
+During any call, `list_reminders` reads out the pending reminders ("number 1, Call Ali, tomorrow at 10:00 AM") and `cancel_reminder` removes one by its number.
+
+| Variable | Default | Notes |
+| --- | --- | --- |
+| `TARGET_SIP_URI` | `sip:ghilman@sip.linphone.org` | Who reminder calls ring. Shorthand `name` becomes `sip:name@sip.linphone.org`. Optional |
+
+Reminder calls rely on the same SIP account and API keys as everything else; set `TARGET_SIP_URI` if your Linphone username is not `ghilman`.
 
 ### PC Bridge protocol
 
@@ -196,6 +222,7 @@ History keeps the last `MAX_HISTORY_MESSAGES` (16) messages per call. The only t
 | `SIP_DOMAIN` | `sip.linphone.org` | Required |
 | `SIP_USERNAME` / `SIP_PASSWORD` | - | Required; JARVIS account |
 | `USER_SIP_URI` | - | Required; who `POST /call` rings. Shorthand `name` becomes `sip:name@sip.linphone.org` |
+| `TARGET_SIP_URI` | `sip:ghilman@sip.linphone.org` | Optional; who proactive reminder calls ring. Shorthand `name` becomes `sip:name@sip.linphone.org` |
 | `SIP_TRANSPORT` | `tls` | `tls` (5061), `tcp` or `udp` (5060) |
 | `SIP_PORT` / `SIP_REGISTRAR_URI` | 0 / auto | Only override if your provider is different |
 | `SIP_TLS_VERIFY` | `true` | Keep on unless debugging |
@@ -255,6 +282,7 @@ docker compose down && docker volume rm sip-agent_jarvis-data && docker compose 
 | JARVIS does not hear you | Mic permission on the Linphone device, or VAD threshold: try `VAD_MIN_THRESHOLD_DB=-50` |
 | `Only 0 of 3 startup phrases are cached` warning | Fish Audio key/quota problem; calls still work, but without the instant greeting and "Yes, sir." / "One moment, sir." fillers |
 | Calls drop after ~30 minutes | `MAX_CALL_MINUTES` limit (by design) |
+| A reminder call did not arrive | Reminders are only dialled while SIP is registered and no other call is active (it stays pending and retries every 30 s). Check the logs for "reminder" warnings and confirm `TARGET_SIP_URI` |
 | Inbound call from Linphone does not arrive | Registration is over TLS with connection reuse, so it normally works behind NAT; if your server's network blocks it, place the call from JARVIS side via `POST /call` or set `SIP_TRANSPORT=tcp` |
 
 ## Development and self-checks
@@ -282,13 +310,14 @@ The loopback harness starts a second PJSIP endpoint in the same container acting
 ```text
 sip-agent/
   app/
-    main.py        entry point: phrase cache -> SIP client -> HTTP server -> graceful shutdown
+    main.py        entry point: phrase cache -> SIP client -> reminder scheduler -> HTTP server -> graceful shutdown
     config.py      .env parsing and validation
     sip_client.py  pjsua2 wrapper (the only module that imports pjsua2)
     agent.py       CallSession: greeting, VAD listen, reply, barge-in, hang-up rules
-    brain.py       Groq Whisper + chat + the tool-calling loop (weather, laptop, local tools)
-    tools.py       OpenAI tool schemas + executors: get_current_time, web_search, remember_fact, forget_fact, calendar
-    memory.py      SQLite long-term memory at data/memory.db (save/list/delete/format for prompt)
+    brain.py       Groq Whisper + chat + the tool-calling loop (weather, laptop, local tools, reminder opener)
+    tools.py       OpenAI tool schemas + executors: get_current_time, web_search, remember_fact, forget_fact, calendar, reminders
+    memory.py      SQLite long-term memory at data/memory.db (facts + reminders)
+    reminders.py   background 30 s check that places outbound reminder calls with an LLM-written opener
     calendar_tool.py  Google Calendar via service account: list_calendar_events, create_calendar_event (Asia/Karachi)
     tts.py         Fish Audio client and on-disk phrase cache
     audio.py       16 kHz frame buffer bridging the SIP audio port and the call session

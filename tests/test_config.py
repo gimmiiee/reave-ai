@@ -69,6 +69,17 @@ def test_invalid_values_raise():
         make_settings(BARGE_IN="maybe")
 
 
+def test_reminder_target_uri_defaults_and_is_configurable():
+    settings = make_settings()
+    assert settings.target_sip_uri == "sip:ghilman@sip.linphone.org"
+    assert "reminder_target=sip:ghilman@sip.linphone.org" in settings.describe()
+    assert make_settings(TARGET_SIP_URI="owner").target_sip_uri == "sip:owner@sip.linphone.org"
+    assert (
+        make_settings(TARGET_SIP_URI="sip:friend@sip.linphone.org").target_sip_uri
+        == "sip:friend@sip.linphone.org"
+    )
+
+
 def test_ack_can_be_enabled_explicitly():
     settings = make_settings(ACK_ENABLED="true")
     assert settings.ack_enabled is True

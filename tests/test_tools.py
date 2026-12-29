@@ -42,6 +42,9 @@ def test_tool_schemas_are_openai_compatible():
         "forget_fact",
         "list_calendar_events",
         "create_calendar_event",
+        "set_reminder",
+        "list_reminders",
+        "cancel_reminder",
     ]
     assert set(tools.TOOL_EXECUTORS) == set(names)
     for schema in tools.TOOL_SCHEMAS:
@@ -58,7 +61,13 @@ def test_tool_schemas_are_openai_compatible():
         "forget_fact": ["keyword"],
         "list_calendar_events": [],
         "create_calendar_event": ["title", "start_iso"],
+        "set_reminder": ["message", "trigger_at_iso"],
+        "list_reminders": [],
+        "cancel_reminder": ["reminder_id"],
     }
+    set_reminder_schema = next(s for s in tools.TOOL_SCHEMAS if s["function"]["name"] == "set_reminder")
+    assert "get_current_time" in set_reminder_schema["function"]["description"]
+    assert "in 5 minutes" in set_reminder_schema["function"]["description"]
 
 
 # --------------------------------------------------------------------------- web_search
@@ -169,6 +178,156 @@ def test_memory_tool_errors_become_short_strings(monkeypatch):
     assert "could not update memory" in tools.forget_fact("fact").lower()
 
 
+# --------------------------------------------------------------------------- reminders
+NOW_PKT_EVENING = datetime(2026, 12, 29, 16, 0, tzinfo=UTC)  # Tuesday, 29 December 2026, 9:00 PM PKT
+
+
+def test_set_reminder_confirms_in_pkt_and_saves_row():
+    text = tools.set_reminder("  Take   medicine ", "2026-12-29T21:30", now=NOW_PKT_EVENING)
+    assert text == "Reminder set for 9:30 PM."
+    rows = memory.list_pending_reminders()
+    assert len(rows) == 1
+    assert rows[0]["message"] == "Take medicine"
+    assert rows[0]["trigger_at_iso"] == "2026-12-29T21:30:00+05:00"
+
+    assert tools.set_reminder("Call Ali", "2026-12-30T09:15", now=NOW_PKT_EVENING) == (
+        "Reminder set for tomorrow at 9:15 AM."
+    )
+    assert tools.set_reminder("Pay rent", "2026-12-31T10:00", now=NOW_PKT_EVENING) == (
+        "Reminder set for Thursday, 31 December at 10:00 AM."
+    )
+    assert tools.set_reminder("Dentist", "2027-01-05T08:00", now=NOW_PKT_EVENING) == (
+        "Reminder set for Tuesday, 5 January 2027 at 8:00 AM."
+    )
+    assert tools.set_reminder("Midnight snack", "2026-12-30T00:00", now=NOW_PKT_EVENING) == (
+        "Reminder set for tomorrow at 12:00 AM."
+    )
+    assert tools.set_reminder("Lunch", "2026-12-30T12:00", now=NOW_PKT_EVENING) == (
+        "Reminder set for tomorrow at 12:00 PM."
+    )
+    assert len(memory.list_pending_reminders()) == 6
+
+
+def test_set_reminder_converts_other_offsets_to_pkt():
+    # 16:30 UTC is 9:30 PM PKT, still "today" in Pakistan.
+    assert tools.set_reminder("Evening walk", "2026-12-29T16:30:00Z", now=NOW_PKT_EVENING) == (
+        "Reminder set for 9:30 PM."
+    )
+    assert tools.set_reminder("Explicit offset", "2026-12-29T22:45:00+05:00", now=NOW_PKT_EVENING) == (
+        "Reminder set for 10:45 PM."
+    )
+    # 20:00 UTC on the 29th is already 1:00 AM on the 30th in Pakistan.
+    assert tools.set_reminder("Late night", "2026-12-29T20:00:00Z", now=NOW_PKT_EVENING) == (
+        "Reminder set for tomorrow at 1:00 AM."
+    )
+    rows = memory.list_pending_reminders()
+    assert [row["trigger_at_iso"] for row in rows] == [
+        "2026-12-29T21:30:00+05:00",
+        "2026-12-29T22:45:00+05:00",
+        "2026-12-30T01:00:00+05:00",
+    ]
+
+
+def test_set_reminder_rejects_blank_past_and_unreadable_times_without_saving():
+    assert tools.set_reminder("   ", "2026-12-29T21:30", now=NOW_PKT_EVENING) == (
+        "I need to know what to remind you about, sir."
+    )
+    assert tools.set_reminder(None, "2026-12-29T21:30", now=NOW_PKT_EVENING) == (
+        "I need to know what to remind you about, sir."
+    )
+    assert tools.set_reminder("Take medicine", "", now=NOW_PKT_EVENING) == (
+        "I need a time for that reminder, sir, for example 2026-12-30T21:30."
+    )
+    for bad in ("in 5 minutes", "tonight at 10", "2026-13-01T10:00", "2026-12-29T25:99", "29-12-2026 21:30"):
+        assert tools.set_reminder("Take medicine", bad, now=NOW_PKT_EVENING) == tools.INVALID_REMINDER_TIME_MESSAGE
+    # Exactly now or earlier is refused so a reminder never fires in the past.
+    assert "already passed" in tools.set_reminder("Take medicine", "2026-12-29T21:00", now=NOW_PKT_EVENING)
+    assert "already passed" in tools.set_reminder("Take medicine", "2026-12-29T16:00:00Z", now=NOW_PKT_EVENING)
+    assert memory.list_pending_reminders() == []
+
+
+def test_set_reminder_caps_message_length_and_handles_database_errors(monkeypatch):
+    text = tools.set_reminder("Y" * 900, "2026-12-29T21:30", now=NOW_PKT_EVENING)
+    assert text == "Reminder set for 9:30 PM."
+    saved = memory.list_pending_reminders()[0]["message"]
+    assert len(saved) <= memory.MAX_REMINDER_CHARS and saved.endswith("...")
+
+    def boom(*args, **kwargs):
+        raise sqlite3.OperationalError("unable to open database file")
+
+    monkeypatch.setattr(memory, "save_reminder", boom)
+    assert "could not save" in tools.set_reminder("Take medicine", "2026-12-29T21:30", now=NOW_PKT_EVENING).lower()
+
+
+def test_list_reminders_summarises_upcoming_pending_reminders():
+    now = NOW_PKT_EVENING
+    assert tools.list_reminders(now=now) == "You have no upcoming reminders, sir."
+
+    tools.set_reminder("Dentist", "2027-01-05T09:00", now=now)
+    assert tools.list_reminders(now=now) == (
+        "You have 1 reminder: number 1, Dentist, on Tuesday, 5 January 2027 at 9:00 AM."
+    )
+
+    tools.set_reminder("Call Ali", "2026-12-30T10:00", now=now)
+    tools.set_reminder("Take medicine", "2026-12-29T21:30", now=now)
+    text = tools.list_reminders(now=now)
+    assert text == (
+        "You have 3 reminders: number 3, Take medicine, today at 9:30 PM, "
+        "number 2, Call Ali, tomorrow at 10:00 AM, "
+        "and number 1, Dentist, on Tuesday, 5 January 2027 at 9:00 AM."
+    )
+
+
+def test_list_reminders_shows_due_now_shortens_long_messages_and_caps_at_five():
+    memory.save_reminder("Take medicine", "2026-12-29T21:00")
+    later = datetime(2026, 12, 29, 16, 20, tzinfo=UTC)  # 9:20 PM PKT, reminder is overdue but pending
+    assert tools.list_reminders(now=later) == "You have 1 reminder: number 1, Take medicine, due now."
+
+    for index in range(2, 8):
+        memory.save_reminder(f"Reminder {index}", "2026-12-29T21:30")
+    text = tools.list_reminders(now=NOW_PKT_EVENING)
+    # The first reminder (9:00 PM) is still pending and already overdue at 9:00 PM, so it reads "due now".
+    assert text.startswith("You have 7 reminders: number 1, Take medicine, due now, number 2, Reminder 2, today at 9:30 PM,")
+    assert "number 5, Reminder 5, today at 9:30 PM, and 2 more." in text
+    assert "Reminder 6" not in text and "Reminder 7" not in text
+
+    for row in memory.list_pending_reminders():
+        memory.delete_reminder(row["id"])
+    memory.save_reminder("word " * 80, "2026-12-29T21:30")
+    long_text = tools.list_reminders(now=NOW_PKT_EVENING)
+    assert long_text.startswith("You have 1 reminder: number 8, word word")
+    assert "..., today at 9:30 PM." in long_text  # message is shortened, time still spoken
+    assert len(long_text) < 180
+
+
+def test_cancel_reminder_deletes_pending_only_and_validates_ids():
+    first = memory.save_reminder("Take medicine", "2026-12-29T21:30")
+    second = memory.save_reminder("Call Ali", "2026-12-30T09:00")
+
+    assert tools.cancel_reminder(first) == "Cancelled reminder number 1, sir."
+    assert [row["id"] for row in memory.list_pending_reminders()] == [second]
+    assert tools.cancel_reminder(first) == "I couldn't find a pending reminder with number 1, sir."
+    assert tools.cancel_reminder(f"#{second}") == "Cancelled reminder number 2, sir."
+    assert memory.list_pending_reminders() == []
+
+    # A reminder that already fired (done) is not cancellable through the tool.
+    done = memory.save_reminder("Already fired", "2026-12-29T21:00")
+    memory.mark_reminder_done(done)
+    assert tools.cancel_reminder(done) == "I couldn't find a pending reminder with number 3, sir."
+
+    for bad in ("", "   ", "abc", 0, -2, None):
+        assert tools.cancel_reminder(bad) == "Tell me the number of the reminder to cancel, sir."
+
+
+def test_reminder_tool_errors_become_short_strings(monkeypatch):
+    def boom(*args, **kwargs):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(memory, "list_pending_reminders", boom)
+    assert "could not read your reminders" in tools.list_reminders().lower()
+    assert "could not update your reminders" in tools.cancel_reminder(1).lower()
+
+
 # --------------------------------------------------------------------------- dispatch
 async def test_run_tool_dispatches_each_tool_and_never_raises(fake_ddgs, monkeypatch):
     fake_ddgs.results = [{"title": "Headline", "body": "Something happened."}]
@@ -234,6 +393,48 @@ async def test_calendar_tools_fail_gracefully_when_unconfigured_or_broken(monkey
     assert (
         await tools.run_tool("create_calendar_event", {"title": "Dentist", "start_iso": "2026-12-30T15:00"})
         == "The create_calendar_event tool failed."
+    )
+
+
+async def test_run_tool_dispatches_reminder_tools(monkeypatch):
+    calls = []
+
+    def fake_set(message, trigger_at_iso):
+        calls.append(("set", message, trigger_at_iso))
+        return "Reminder set for 9:30 PM."
+
+    def fake_list():
+        calls.append(("list",))
+        return "You have no upcoming reminders, sir."
+
+    def fake_cancel(reminder_id):
+        calls.append(("cancel", reminder_id))
+        return "Cancelled reminder number 3, sir."
+
+    monkeypatch.setattr(tools, "set_reminder", fake_set)
+    monkeypatch.setattr(tools, "list_reminders", fake_list)
+    monkeypatch.setattr(tools, "cancel_reminder", fake_cancel)
+
+    assert await tools.run_tool(
+        "set_reminder", {"message": "Take medicine", "trigger_at_iso": "2026-12-29T21:30", "db_path": "/evil"}
+    ) == "Reminder set for 9:30 PM."
+    assert await tools.run_tool("list_reminders", {}) == "You have no upcoming reminders, sir."
+    assert await tools.run_tool("cancel_reminder", {"reminder_id": 3}) == "Cancelled reminder number 3, sir."
+    assert await tools.run_tool("cancel_reminder", {"reminder_id": "4"}) == "Cancelled reminder number 3, sir."
+    assert calls == [
+        ("set", "Take medicine", "2026-12-29T21:30"),
+        ("list",),
+        ("cancel", 3),
+        ("cancel", "4"),
+    ]
+
+    def explode(*args, **kwargs):
+        raise RuntimeError("kaboom")
+
+    monkeypatch.setattr(tools, "set_reminder", explode)
+    assert (
+        await tools.run_tool("set_reminder", {"message": "x", "trigger_at_iso": "2026-12-29T21:30"})
+        == "The set_reminder tool failed."
     )
 
 

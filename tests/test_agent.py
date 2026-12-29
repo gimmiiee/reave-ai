@@ -602,6 +602,51 @@ async def test_outbound_call_speaks_initial_message_first():
     await h.stop()
 
 
+async def test_outbound_opener_is_kept_as_context_for_the_callers_reply():
+    settings = fast_settings()
+    opener = "Hey Ghilmaan, just a quick nudge to take your medicine."
+    reply = "Done, sir. I'll remind you again in ten minutes."
+    tts = FakeTTS(seconds=0.25, tags={opener: TAG_GREETING, reply: TAG_REPLY})
+    brain = FakeBrain(transcripts=["snooze it 10 minutes"], replies=[reply])
+    h = Harness(settings, brain, tts, direction="outbound", initial_message=opener)
+    await h.start()
+    assert await h.wait_listening()
+    assert tts.calls == [opener]  # the LLM-written opener is spoken first via TTS
+    assert h.session.history == [{"role": "assistant", "content": opener}]
+
+    await h.say(speech(0.3))
+    assert await wait_until(lambda: TAG_REPLY in h.tags(), 4.0)
+    assert await h.wait_listening()
+    await h.stop()
+
+    history_for_reply, text_for_reply = brain.reply_calls[0]
+    assert text_for_reply == "snooze it 10 minutes"
+    assert history_for_reply == [{"role": "assistant", "content": opener}]
+    assert "OUTBOUND CALL" in brain.memory_contexts[0]
+    assert opener in brain.memory_contexts[0]
+    assert h.session.history == [
+        {"role": "assistant", "content": opener},
+        {"role": "user", "content": "snooze it 10 minutes"},
+        {"role": "assistant", "content": reply},
+    ]
+    assert h.session.transcript == [("snooze it 10 minutes", reply)]
+
+
+async def test_inbound_greeting_is_not_treated_as_an_outbound_opener():
+    settings = fast_settings()
+    tts = FakeTTS(seconds=0.2, tags={GREETING_TEXT: TAG_GREETING, "Hello, sir.": TAG_REPLY})
+    brain = FakeBrain(transcripts=["hello"], replies=["Hello, sir."])
+    h = Harness(settings, brain, tts)
+    await h.start()
+    assert await h.wait_listening()
+    assert h.session.history == []
+    await h.say(speech(0.3))
+    assert await wait_until(lambda: TAG_REPLY in h.tags(), 4.0)
+    await h.stop()
+    assert brain.reply_calls[0][0] == []
+    assert brain.memory_contexts == [""]
+
+
 async def test_stop_during_thinking_does_not_speak():
     settings = fast_settings()
     tts = FakeTTS(seconds=0.25, tags={GREETING_TEXT: TAG_GREETING, "Too late, sir.": TAG_REPLY})

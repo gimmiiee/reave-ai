@@ -196,3 +196,146 @@ def test_replace_legacy_name_memory_noop_cases(tmp_path, monkeypatch):
     memory.save_memory("Old note: Rilman called.", db_path=tmp_path / "env.db")
     assert memory.replace_legacy_name_memories() == 1
     assert [row["fact"] for row in memory.list_memories()] == [memory.CANONICAL_NAME_FACT]
+
+
+# --------------------------------------------------------------------------- reminders
+def test_reminders_table_schema_and_coexists_with_memories(tmp_path):
+    path = db(tmp_path)
+    memory.save_memory("The caller likes mangoes.", db_path=path)
+    memory.save_reminder("Take medicine", "2026-12-29T21:30", db_path=path)
+
+    with sqlite3.connect(path) as conn:
+        columns = [(row[1], row[2], row[3], row[4], row[5]) for row in conn.execute("PRAGMA table_info(reminders)")]
+        row = conn.execute("SELECT id, message, trigger_at_iso, done, created_at FROM reminders").fetchone()
+    # (name, type, notnull, default, pk)
+    assert columns == [
+        ("id", "INTEGER", 0, None, 1),
+        ("message", "TEXT", 1, None, 0),
+        ("trigger_at_iso", "TEXT", 1, None, 0),
+        ("done", "INTEGER", 1, "0", 0),
+        ("created_at", "TEXT", 1, None, 0),
+    ]
+    assert row[0] == 1 and row[1] == "Take medicine" and row[2] == "2026-12-29T21:30:00+05:00" and row[3] == 0
+    datetime.fromisoformat(row[4])
+    # Adding the reminders table never disturbed the existing memories table.
+    assert [item["fact"] for item in memory.list_memories(db_path=path)] == ["The caller likes mangoes."]
+
+
+def test_existing_database_without_reminders_table_gets_it_on_next_use(tmp_path):
+    path = db(tmp_path)
+    with sqlite3.connect(path) as conn:
+        conn.execute("CREATE TABLE memories (id INTEGER PRIMARY KEY, fact TEXT NOT NULL, created_at TEXT NOT NULL)")
+        conn.commit()
+    assert memory.list_pending_reminders(db_path=path) == []
+    assert memory.save_reminder("Call the dentist", "2026-12-30T09:00", db_path=path) == 1
+    assert [row["message"] for row in memory.list_pending_reminders(db_path=path)] == ["Call the dentist"]
+
+
+def test_save_reminder_normalises_to_pkt_cleans_and_validates(tmp_path):
+    path = db(tmp_path)
+    first = memory.save_reminder("  Take   medicine  ", "2026-12-29T16:30:00Z", db_path=path)  # 9:30 PM PKT
+    second = memory.save_reminder("Call Ali", "2026-12-30T09:00:00+05:00", db_path=path)
+    third = memory.save_reminder("Dentist", "2026-12-30T04:00", db_path=path)  # naive = PKT
+    assert first == 1 and second == 2 and third == 3
+    rows = memory.list_pending_reminders(db_path=path)
+    assert [row["trigger_at_iso"] for row in rows] == [
+        "2026-12-29T21:30:00+05:00",  # sorted soonest first
+        "2026-12-30T04:00:00+05:00",
+        "2026-12-30T09:00:00+05:00",
+    ]
+    assert rows[0] == {
+        "id": 1,
+        "message": "Take medicine",
+        "trigger_at_iso": "2026-12-29T21:30:00+05:00",
+        "created_at": rows[0]["created_at"],
+    }
+
+    clean = db(tmp_path / "clean")
+    assert memory.save_reminder("   ", "2026-12-29T21:30", db_path=clean) is None
+    assert memory.save_reminder("Take medicine", "", db_path=clean) is None
+    assert memory.save_reminder("Take medicine", "tonight at ten", db_path=clean) is None
+    assert memory.save_reminder("Take medicine", "2026-13-40T25:99", db_path=clean) is None
+    assert not clean.exists()  # invalid input never creates the database
+
+
+def test_long_reminder_messages_are_capped(tmp_path):
+    path = db(tmp_path)
+    memory.save_reminder("x" * 900, "2026-12-29T21:30", db_path=path)
+    message = memory.list_pending_reminders(db_path=path)[0]["message"]
+    assert len(message) == memory.MAX_REMINDER_CHARS
+    assert message.endswith("...")
+
+
+def test_list_pending_reminders_orders_by_trigger_then_id(tmp_path):
+    path = db(tmp_path)
+    memory.save_reminder("Later", "2026-12-31T08:00", db_path=path)
+    memory.save_reminder("First nine-thirty", "2026-12-29T21:30", db_path=path)
+    memory.save_reminder("Second nine-thirty", "2026-12-30T21:30", db_path=path)
+    memory.save_reminder("Same time", "2026-12-29T21:30", db_path=path)
+    messages = [row["message"] for row in memory.list_pending_reminders(db_path=path)]
+    assert messages == ["First nine-thirty", "Same time", "Second nine-thirty", "Later"]
+
+
+def test_get_due_reminders_boundaries_offsets_and_bad_now(tmp_path):
+    path = db(tmp_path)
+    memory.save_reminder("Past", "2026-12-29T20:00", db_path=path)
+    memory.save_reminder("Exact", "2026-12-29T21:30", db_path=path)
+    memory.save_reminder("Future", "2026-12-29T21:31", db_path=path)
+
+    assert [row["message"] for row in memory.get_due_reminders("2026-12-29T21:30:00+05:00", db_path=path)] == [
+        "Past", "Exact",
+    ]
+    # 16:30 UTC is 21:30 PKT; the comparison is timezone-aware, not a plain string compare.
+    assert [row["message"] for row in memory.get_due_reminders("2026-12-29T16:30:00Z", db_path=path)] == [
+        "Past", "Exact",
+    ]
+    assert [row["message"] for row in memory.get_due_reminders("2026-12-29T21:30", db_path=path)] == ["Past", "Exact"]
+    assert [row["message"] for row in memory.get_due_reminders("2026-12-29T20:59:59+05:00", db_path=path)] == ["Past"]
+    # 14:59:59 UTC is 19:59:59 PKT, one second before the earliest reminder.
+    assert memory.get_due_reminders("2026-12-29T14:59:59+00:00", db_path=path) == []
+    assert memory.get_due_reminders("not a date", db_path=path) == []
+    assert memory.get_due_reminders("", db_path=path) == []
+    assert memory.get_due_reminders(None, db_path=path) == []
+
+
+def test_mark_reminder_done_is_one_way_and_hides_from_pending_and_due(tmp_path):
+    path = db(tmp_path)
+    first = memory.save_reminder("Take medicine", "2026-12-29T21:30", db_path=path)
+    second = memory.save_reminder("Call Ali", "2026-12-29T21:30", db_path=path)
+
+    assert memory.mark_reminder_done(first, db_path=path) is True
+    assert memory.mark_reminder_done(first, db_path=path) is False  # already done
+    assert memory.mark_reminder_done(999, db_path=path) is False
+    for bad in (None, "", "abc", 0, -3, "#x"):
+        assert memory.mark_reminder_done(bad, db_path=path) is False
+    assert memory.mark_reminder_done(f"#{second}", db_path=path) is True
+
+    assert memory.list_pending_reminders(db_path=path) == []
+    assert memory.get_due_reminders("2026-12-30T00:00", db_path=path) == []
+    with sqlite3.connect(path) as conn:
+        assert conn.execute("SELECT id, done FROM reminders ORDER BY id").fetchall() == [(1, 1), (2, 1)]
+
+
+def test_delete_reminder_removes_by_id_and_handles_misses(tmp_path):
+    path = db(tmp_path)
+    first = memory.save_reminder("Take medicine", "2026-12-29T21:30", db_path=path)
+    second = memory.save_reminder("Call Ali", "2026-12-30T09:00", db_path=path)
+
+    assert memory.delete_reminder(first, db_path=path) is True
+    assert memory.delete_reminder(first, db_path=path) is False  # already gone
+    assert memory.delete_reminder(999, db_path=path) is False
+    for bad in (None, "", "abc", 0, -1):
+        assert memory.delete_reminder(bad, db_path=path) is False
+    assert [row["id"] for row in memory.list_pending_reminders(db_path=path)] == [second]
+    assert memory.delete_reminder(f"#{second}", db_path=path) is True
+    assert memory.list_pending_reminders(db_path=path) == []
+
+
+def test_reminders_persist_across_connections_and_use_env_path(tmp_path, monkeypatch):
+    path = db(tmp_path)
+    memory.save_reminder("Persisted reminder", "2026-12-29T21:30", db_path=path)
+    assert [row["message"] for row in memory.list_pending_reminders(db_path=path)] == ["Persisted reminder"]
+
+    monkeypatch.setenv("MEMORY_DB_PATH", str(tmp_path / "env.db"))
+    memory.save_reminder("Env reminder", "2026-12-29T22:00")
+    assert [row["message"] for row in memory.list_pending_reminders()] == ["Env reminder"]

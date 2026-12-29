@@ -18,6 +18,9 @@ GREETING_TEXT = "JARVIS here, sir. How may I help?"
 ACK_TEXT = "Yes, sir."
 FILLER_TEXT = "One moment, sir."
 
+# Where proactive reminder calls ring when TARGET_SIP_URI is not set.
+DEFAULT_TARGET_SIP_URI = "sip:ghilman@sip.linphone.org"
+
 
 class ConfigError(RuntimeError):
     """Raised when required environment variables are missing or invalid."""
@@ -73,6 +76,7 @@ class Settings:
     sip_username: str
     sip_password: str = field(repr=False)
     user_sip_uri: str
+    target_sip_uri: str = DEFAULT_TARGET_SIP_URI
     sip_transport: str = "tls"
     sip_port: int = 0
     sip_tls_ca_file: str = "/etc/ssl/certs/ca-certificates.crt"
@@ -141,7 +145,7 @@ class Settings:
         bridge = "configured" if (self.pc_bridge_url and self.pc_bridge_key) else "not configured"
         return (
             f"account={self.account_id_uri} transport={self.sip_transport}:{self.sip_effective_port} "
-            f"registrar={self.registrar_uri} target={self.user_sip_uri} "
+            f"registrar={self.registrar_uri} target={self.user_sip_uri} reminder_target={self.target_sip_uri} "
             f"chat_model={self.groq_chat_model} stt_model={self.groq_stt_model} "
             f"fish_model={self.fish_model} fish_format={self.fish_format} pc_bridge={bridge} "
             f"http={self.http_host}:{self.http_port} vad_silence_ms={self.vad_silence_ms} "
@@ -165,6 +169,10 @@ class Settings:
             sip_username=_env(env, "SIP_USERNAME"),
             sip_password=env.get("SIP_PASSWORD", ""),
             user_sip_uri=_normalize_sip_uri(_env(env, "USER_SIP_URI"), domain),
+            target_sip_uri=(
+                _normalize_sip_uri(_env(env, "TARGET_SIP_URI", DEFAULT_TARGET_SIP_URI), domain)
+                or DEFAULT_TARGET_SIP_URI
+            ),
             sip_transport=transport,
             sip_port=_number(env, "SIP_PORT", 0, int, 0, 65535),
             sip_tls_ca_file=_env(env, "SIP_TLS_CA_FILE", "/etc/ssl/certs/ca-certificates.crt"),

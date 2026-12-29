@@ -6,7 +6,7 @@ import asyncio
 import json
 import logging
 import re
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable
 from urllib.parse import urlsplit
 
@@ -28,6 +28,14 @@ ISLAMABAD_LON = 73.0479
 WHISPER_PROMPT = "Caller name is Ghilman (pronounced Ghilmaan). Assistant name is JARVIS."
 MAX_REPLY_CHARS = 700
 MAX_TOOL_ROUNDS = 3  # tool-calling rounds per turn; one final plain-answer round follows
+MAX_REMINDER_OPENER_CHARS = 240
+
+# The brief given to Groq when a reminder fires so the outbound call opens like a real person, not a robot.
+REMINDER_CALL_INSTRUCTION = (
+    "You are calling Ghilmaan (spelled Ghilman, pronounced Ghilmaan) to remind him about something he asked "
+    "you to nudge him on. Open the call casually and naturally like a real assistant or friend in 1 short "
+    "spoken sentence (no robotic 'Reminder:' prefix, vary your wording naturally each time, and no markdown or symbols)."
+)
 
 WEATHER_CODES = {
     0: "clear skies", 1: "mainly clear skies", 2: "partly cloudy skies", 3: "overcast skies",
@@ -94,6 +102,14 @@ TOOLS - USE THEM WHENEVER THEY APPLY
    - Use for any question about the caller's schedule, meetings or appointments; never guess what is on their calendar. Pass a YYYY-MM-DD date, or leave it empty for today in Pakistan. Summarise the day in one or two spoken sentences with titles and start times only.
 8. create_calendar_event
    - Use when the caller asks to add, schedule or book something. Give a short title, the start in ISO local Pakistan time such as "2026-12-30T15:00" (resolve "tomorrow", "next Monday" and similar against the current date first), and duration_minutes when the caller mentions one; otherwise omit it for the 30 minute default. Confirm briefly in one sentence once it is added. If the tool says the calendar is not connected, say so plainly.
+9. set_reminder
+   - Use when the caller asks you to remind them about something at a later time, for example "remind me in 5 minutes to take my medicine", "remind me tonight at 10 to call Ali" or "snooze it 10 minutes". When the reminder is due, JARVIS calls the caller's phone himself and reminds them naturally.
+   - RELATIVE TIMES: ALWAYS call get_current_time first whenever the time is relative or vague ("in 5 minutes", "in an hour", "tonight at 10", "tomorrow at 8", "this evening", "snooze it 10 minutes") and work out the exact date and time from that result; never guess the current date or time. Pass the result as an ISO 8601 timestamp in Pakistan time, for example "2026-12-30T21:30" or "2026-12-30T21:30:00+05:00". "Tonight at 10" means 10 PM PKT today, or tomorrow if it is already past 10 PM; for vague times pick a sensible one and say which time you chose.
+   - Pass a short, clear message saying what to remind them about. For a snooze, set a new reminder for now plus that delay with the same reminder message. After the tool confirms, reply briefly with the reminder time, for example "Reminder set for 9:30 PM." If the tool says the time has passed, ask for a time in the future.
+10. list_reminders
+   - Use when the caller asks what reminders they have set or when the next one is, or before cancelling one. Summarise them briefly with their numbers and times.
+11. cancel_reminder
+   - Use when the caller wants to cancel a reminder. Pass its number; call list_reminders first if you do not know it. Confirm briefly once it is cancelled.
 - Tool results are raw data for you and are never lines to read aloud: never speak URLs, JSON, result keys, code or markdown. Turn what you learn into plain, natural spoken sentences.
 
 GENERAL BEHAVIOUR
@@ -254,6 +270,14 @@ def _truncate_for_speech(text: str, limit: int = MAX_REPLY_CHARS) -> str:
     if " " in cut:
         cut = cut.rsplit(" ", 1)[0]
     return cut.rstrip(" ,;:") + "."
+
+
+def reminder_fallback_opener(message: str) -> str:
+    """Casual opener used only when the LLM cannot write one (keeps reminder calls working offline)."""
+    text = " ".join(str(message or "").split())
+    if not text:
+        return "Hey Ghilmaan, just a quick nudge as you asked."
+    return _truncate_for_speech(f"Hey Ghilmaan, just a quick nudge: {text}.", MAX_REMINDER_OPENER_CHARS)
 
 
 def _parse_arguments(raw: Any) -> dict:
@@ -471,6 +495,52 @@ class JarvisBrain:
                 return _truncate_for_speech(text)
             raise BrainError("Groq returned an empty reply.")
         raise BrainError("Groq did not produce an answer.")
+
+    # ------------------------------------------------------------------ reminder call opener
+    async def compose_reminder_opener(self, message: str, *, now: datetime | None = None) -> str:
+        """Write the natural one-line opener for a reminder call, using the reminder and current PKT time.
+
+        Never raises: if Groq is unreachable or returns nothing speakable, a casual fallback line is used.
+        The caller's reminder message is always included, so JARVIS can handle "snooze it" afterwards.
+        """
+        reminder = " ".join(str(message or "").split())[:600]
+        moment = now if now is not None else datetime.now(timezone.utc)
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=timezone.utc)
+        current_time = tools.get_current_time(moment)
+        payload: dict[str, Any] = {
+            "model": self.chat_model,
+            "messages": [
+                {"role": "system", "content": REMINDER_CALL_INSTRUCTION},
+                {
+                    "role": "user",
+                    "content": (
+                        f'The reminder message is: "{reminder}"\n'
+                        f"The current date and time in Pakistan is {current_time}."
+                    ),
+                },
+            ],
+            "temperature": 0.95,
+            "max_tokens": 90,
+        }
+        opener = ""
+        try:
+            response = await self._post(
+                f"{self._groq_base_url}/chat/completions", what="the reminder call", json_body=payload
+            )
+            try:
+                data = response.json()
+            except ValueError:
+                data = None
+            choices = data.get("choices") if isinstance(data, dict) else None
+            message_obj = choices[0].get("message") if choices and isinstance(choices[0], dict) else None
+            content = message_obj.get("content") if isinstance(message_obj, dict) else None
+            opener = clean_reply(content if isinstance(content, str) else "")
+        except BrainError as exc:
+            logger.warning("Could not write a reminder opener (%s); using the plain fallback", exc)
+        if not opener:
+            return reminder_fallback_opener(reminder)
+        return _truncate_for_speech(opener, MAX_REMINDER_OPENER_CHARS)
 
     def _system_message(self, memory_context: str = "") -> str:
         parts = [SYSTEM_PROMPT]

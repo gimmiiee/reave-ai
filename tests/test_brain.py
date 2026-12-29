@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 
 import httpx
 import pytest
@@ -11,12 +11,15 @@ from app.brain import (
     GROQ_BASE_URL,
     ISLAMABAD_LAT,
     ISLAMABAD_LON,
+    MAX_REMINDER_OPENER_CHARS,
     MAX_TOOL_ROUNDS,
+    REMINDER_CALL_INSTRUCTION,
     SYSTEM_PROMPT,
     WHISPER_PROMPT,
     JarvisBrain,
     clean_reply,
     normalize_pc_command,
+    reminder_fallback_opener,
 )
 from conftest import silence_pcm
 
@@ -148,7 +151,7 @@ async def test_reply_plain_and_payload_shape():
     assert payload["tool_choice"] == "auto"
     assert [tool["function"]["name"] for tool in payload["tools"]] == [
         "get_weather", "pc_command", "get_current_time", "web_search", "remember_fact", "forget_fact",
-        "list_calendar_events", "create_calendar_event",
+        "list_calendar_events", "create_calendar_event", "set_reminder", "list_reminders", "cancel_reminder",
     ]
     roles = [message["role"] for message in payload["messages"]]
     assert roles == ["system", "user", "assistant", "user"]
@@ -523,17 +526,108 @@ def test_clean_reply_removes_urls_markdown_and_raw_json():
     assert clean_reply("2026. A fine year, sir.") == "2026. A fine year, sir."
 
 
-def test_system_prompt_describes_all_eight_tools():
+def test_system_prompt_describes_all_eleven_tools():
     prompt = " ".join(SYSTEM_PROMPT.split())
     for name in (
         "get_weather", "pc_command", "get_current_time", "web_search", "remember_fact", "forget_fact",
         "list_calendar_events", "create_calendar_event",
+        "set_reminder", "list_reminders", "cancel_reminder",
     ):
         assert name in prompt
     assert "never speak URLs, JSON, result keys, code or markdown" in prompt
     assert "never guess what is on their calendar" in prompt
     assert "titles and start times only" in prompt
     assert "duration_minutes when the caller mentions one" in prompt
+
+
+def test_system_prompt_requires_get_current_time_for_relative_reminder_times():
+    prompt = " ".join(SYSTEM_PROMPT.split())
+    # The explicit rule: relative/vague times must be resolved against get_current_time first.
+    assert "ALWAYS call get_current_time first" in prompt
+    for phrase in ('"in 5 minutes"', '"in an hour"', '"tonight at 10"', '"tomorrow at 8"', '"snooze it 10 minutes"'):
+        assert phrase in prompt
+    assert "never guess the current date or time" in prompt
+    assert "ISO 8601 timestamp in Pakistan time" in prompt
+    assert '"Tonight at 10" means 10 PM PKT today, or tomorrow if it is already past 10 PM' in prompt
+    assert "set a new reminder for now plus that delay with the same reminder message" in prompt
+    assert "Reminder set for 9:30 PM." in prompt
+
+
+# --------------------------------------------------------------------------- reminder call opener
+PKT = timezone(timedelta(hours=5))
+REMINDER_NOW = datetime(2026, 12, 29, 16, 30, tzinfo=timezone.utc)  # 9:30 PM PKT, Tuesday
+SUN = chr(0x2600) + chr(0xFE0F)
+
+
+async def test_compose_reminder_opener_sends_message_and_pkt_time_to_groq():
+    seen = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append((request.url.path, json.loads(request.content)))
+        return chat_response('  "Hey Ghilmaan, just a quick nudge to take your medicine."  ')
+
+    brain = make_brain(handler)
+    opener = await brain.compose_reminder_opener("take your medicine", now=REMINDER_NOW)
+    assert opener == "Hey Ghilmaan, just a quick nudge to take your medicine."
+    path, payload = seen[0]
+    assert path == "/openai/v1/chat/completions"
+    assert payload["model"] == "openai/gpt-oss-20b"
+    assert "tools" not in payload and "tool_choice" not in payload
+    assert payload["temperature"] == 0.95
+    assert payload["max_tokens"] == 90
+    roles = [message["role"] for message in payload["messages"]]
+    assert roles == ["system", "user"]
+    assert payload["messages"][0]["content"] == REMINDER_CALL_INSTRUCTION
+    user = payload["messages"][1]["content"]
+    assert 'The reminder message is: "take your medicine"' in user
+    assert "The current date and time in Pakistan is Tuesday, 29 December 2026, 9:30 PM PKT." in user
+
+
+def test_reminder_call_instruction_matches_the_brief():
+    assert REMINDER_CALL_INSTRUCTION == (
+        "You are calling Ghilmaan (spelled Ghilman, pronounced Ghilmaan) to remind him about something he asked "
+        "you to nudge him on. Open the call casually and naturally like a real assistant or friend in 1 short "
+        "spoken sentence (no robotic 'Reminder:' prefix, vary your wording naturally each time, and no markdown or symbols)."
+    )
+
+
+async def test_compose_reminder_opener_cleans_markup_and_defaults_to_now():
+    def handler(request: httpx.Request) -> httpx.Response:
+        return chat_response("**Hey Ghilmaan!** Time to [take a break](https://example.com/x) " + SUN)
+
+    brain = make_brain(handler)
+    opener = await brain.compose_reminder_opener("take a break today")
+    assert opener == "Hey Ghilmaan! Time to take a break"
+    assert "**" not in opener and "http" not in opener and SUN not in opener
+
+
+async def test_compose_reminder_opener_uses_casual_fallback_on_failure_or_empty_reply():
+    def unauthorized(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(401, json={"error": {"message": "Invalid API Key"}})
+
+    brain = make_brain(unauthorized)
+    fallback = await brain.compose_reminder_opener("take your medicine", now=REMINDER_NOW)
+    assert fallback == reminder_fallback_opener("take your medicine")
+    assert fallback == "Hey Ghilmaan, just a quick nudge: take your medicine."
+    assert "Reminder:" not in fallback
+
+    for content in ("   ", '{"opener": "hi"}', '{"opener": "hi"} trailing'):
+        brain = make_brain(lambda request, content=content: chat_response(content))
+        assert await brain.compose_reminder_opener("take your medicine", now=REMINDER_NOW) == fallback
+
+    assert reminder_fallback_opener("  ") == "Hey Ghilmaan, just a quick nudge as you asked."
+
+
+async def test_compose_reminder_opener_keeps_the_line_short():
+    long_line = "Hey Ghilmaan, this is a very long opener. " * 12
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return chat_response(long_line)
+
+    brain = make_brain(handler)
+    opener = await brain.compose_reminder_opener("something", now=REMINDER_NOW)
+    assert 0 < len(opener) <= MAX_REMINDER_OPENER_CHARS
+    assert MAX_REMINDER_OPENER_CHARS == 240
 
 
 def test_system_prompt_has_caller_name_and_memory_update_rules():

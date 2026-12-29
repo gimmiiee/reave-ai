@@ -14,6 +14,7 @@ from . import __version__, memory
 from .agent import CallSession
 from .brain import JarvisBrain
 from .config import ConfigError, Settings, load_settings
+from .reminders import ReminderScheduler
 from .server import create_app
 from .sip_client import SipClient
 from .tts import STARTUP_PHRASES, FishTTS, PhraseCache
@@ -110,11 +111,20 @@ async def run(settings: Settings) -> None:
     server = uvicorn.Server(config)
 
     sip.start()
-    logger.info("HTTP trigger listening on http://%s:%s", settings.http_host, settings.http_port)
+    reminders = ReminderScheduler(settings=settings, sip=sip, brain=brain)
+    reminders.start()
+    logger.info(
+        "HTTP trigger listening on http://%s:%s (reminder calls will ring %s)",
+        settings.http_host, settings.http_port, settings.target_sip_uri,
+    )
     try:
         await server.serve()
     finally:
         logger.info("Shutting down...")
+        try:
+            await reminders.stop()
+        except Exception:
+            logger.exception("Error while stopping the reminder scheduler")
         try:
             await asyncio.to_thread(sip.stop, 10.0)
         except Exception:

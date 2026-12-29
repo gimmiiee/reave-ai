@@ -1,8 +1,12 @@
-"""Long-term memory for JARVIS: a tiny SQLite table of facts that survive across calls.
+"""Long-term memory for JARVIS: SQLite tables of facts and proactive reminders.
 
 The database lives at `data/memory.db` by default (relative to the working directory, or under
 `DATA_DIR` when set). Override the exact file with the `MEMORY_DB_PATH` environment variable or
 by passing `db_path=` to any helper. Everything here is plain stdlib sqlite3 and thread-safe.
+
+Two tables share the file:
+    memories   durable facts about the caller
+    reminders  pending/completed reminder messages with a trigger time in Pakistan time (PKT)
 """
 
 from __future__ import annotations
@@ -11,18 +15,32 @@ import os
 import sqlite3
 import threading
 from contextlib import closing
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 DEFAULT_DB_NAME = "memory.db"
 DEFAULT_LIST_LIMIT = 20
 MAX_LIST_LIMIT = 100
 MAX_FACT_CHARS = 500
+MAX_REMINDER_CHARS = 500
+
+# Asia/Karachi (PKT) is a fixed UTC+5 offset with no daylight saving, so no tzdata is needed.
+PKT = timezone(timedelta(hours=5), "PKT")
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS memories (
     id INTEGER PRIMARY KEY,
     fact TEXT NOT NULL,
+    created_at TEXT NOT NULL
+)
+"""
+
+REMINDERS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS reminders (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    message TEXT NOT NULL,
+    trigger_at_iso TEXT NOT NULL,
+    done INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL
 )
 """
@@ -50,6 +68,7 @@ def _connect(path: Path) -> sqlite3.Connection:
     conn = sqlite3.connect(str(path), timeout=10.0)
     conn.row_factory = sqlite3.Row
     conn.execute(SCHEMA)
+    conn.execute(REMINDERS_SCHEMA)
     return conn
 
 
@@ -175,3 +194,114 @@ def replace_legacy_name_memories(
             )
         conn.commit()
         return len(rows)
+
+
+# --------------------------------------------------------------------------- reminders
+def _parse_iso(value: object) -> datetime | None:
+    """Parse an ISO 8601 timestamp as Pakistan time. Naive values are taken as PKT."""
+    raw = str(value or "").strip()
+    if not raw:
+        return None
+    try:
+        moment = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=PKT)
+    return moment.astimezone(PKT)
+
+
+def _clean_reminder(message: object) -> str:
+    text = " ".join(str(message or "").split())
+    if len(text) > MAX_REMINDER_CHARS:
+        text = text[: MAX_REMINDER_CHARS - 3].rstrip() + "..."
+    return text
+
+
+def _reminder_row(row: sqlite3.Row) -> dict:
+    return {
+        "id": int(row["id"]),
+        "message": row["message"],
+        "trigger_at_iso": row["trigger_at_iso"],
+        "created_at": row["created_at"],
+    }
+
+
+def save_reminder(
+    message: str, trigger_at_iso: str, *, db_path: str | os.PathLike[str] | None = None
+) -> int | None:
+    """Store a pending reminder and return its row id. Blank input or a bad timestamp returns None.
+
+    The trigger time is normalised to Pakistan time (Asia/Karachi) with an explicit +05:00 offset so
+    reminders sort and compare consistently; a value without an offset is taken as PKT.
+    """
+    text = _clean_reminder(message)
+    moment = _parse_iso(trigger_at_iso)
+    if not text or moment is None:
+        return None
+    created_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    with _write_lock, closing(_connect(_resolve(db_path))) as conn:
+        cursor = conn.execute(
+            "INSERT INTO reminders (message, trigger_at_iso, done, created_at) VALUES (?, ?, 0, ?)",
+            (text, moment.isoformat(timespec="seconds"), created_at),
+        )
+        conn.commit()
+        return int(cursor.lastrowid) if cursor.lastrowid is not None else None
+
+
+def list_pending_reminders(*, db_path: str | os.PathLike[str] | None = None) -> list[dict]:
+    """Return every reminder not yet delivered as {id, message, trigger_at_iso, created_at}, soonest first."""
+    with closing(_connect(_resolve(db_path))) as conn:
+        rows = conn.execute(
+            "SELECT id, message, trigger_at_iso, created_at FROM reminders "
+            "WHERE done = 0 ORDER BY trigger_at_iso ASC, id ASC"
+        ).fetchall()
+    return [_reminder_row(row) for row in rows]
+
+
+def get_due_reminders(now_iso: str, *, db_path: str | os.PathLike[str] | None = None) -> list[dict]:
+    """Return pending reminders whose trigger time is at or before now_iso, soonest first.
+
+    now_iso is an ISO 8601 timestamp (naive means PKT; other offsets are converted). An unreadable
+    now_iso returns [] so a bad clock value can never fire everything at once.
+    """
+    now = _parse_iso(now_iso)
+    if now is None:
+        return []
+    due: list[tuple[datetime, dict]] = []
+    for row in list_pending_reminders(db_path=db_path):
+        moment = _parse_iso(row["trigger_at_iso"])
+        if moment is not None and moment <= now:
+            due.append((moment, row))
+    due.sort(key=lambda item: (item[0], item[1]["id"]))
+    return [row for _, row in due]
+
+
+def mark_reminder_done(reminder_id: int, *, db_path: str | os.PathLike[str] | None = None) -> bool:
+    """Mark a pending reminder as delivered. Returns True only if it was pending and is now done."""
+    rid = _as_id(reminder_id)
+    if rid is None:
+        return False
+    with _write_lock, closing(_connect(_resolve(db_path))) as conn:
+        cursor = conn.execute("UPDATE reminders SET done = 1 WHERE id = ? AND done = 0", (rid,))
+        conn.commit()
+        return int(cursor.rowcount or 0) > 0
+
+
+def delete_reminder(reminder_id: int, *, db_path: str | os.PathLike[str] | None = None) -> bool:
+    """Delete a reminder row by id. Returns True if a row was removed."""
+    rid = _as_id(reminder_id)
+    if rid is None:
+        return False
+    with _write_lock, closing(_connect(_resolve(db_path))) as conn:
+        cursor = conn.execute("DELETE FROM reminders WHERE id = ?", (rid,))
+        conn.commit()
+        return int(cursor.rowcount or 0) > 0
+
+
+def _as_id(value: object) -> int | None:
+    text = str(value if value is not None else "").strip().lstrip("#")
+    if not text.isdigit():
+        return None
+    number = int(text)
+    return number if number > 0 else None

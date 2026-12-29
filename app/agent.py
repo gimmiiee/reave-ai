@@ -87,6 +87,8 @@ class CallSession:
         self._finished = asyncio.Event()
         # Long-term memories are read once at call start and injected into the system prompt.
         self._memory_context = ""
+        # For outbound calls, a short note about the opening line already spoken (lets callers snooze replies).
+        self._call_context = ""
 
     # ------------------------------------------------------------------ public API
     @property
@@ -210,6 +212,14 @@ class CallSession:
             # Inbound calls use the pre-rendered greeting clip, so answering never waits on Fish Audio.
             cache_key = "greeting" if greeting == self._settings.greeting else None
             await self._speak(greeting, allow_barge=True, cache_key=cache_key)
+            if self.direction == "outbound" and self.initial_message and not self._stop.is_set():
+                # Keep our own opening line so replies like "snooze it 10 minutes" or "got it, thanks"
+                # have context, and tell the model the call is already under way.
+                self.history.append({"role": "assistant", "content": greeting})
+                self._call_context = (
+                    "OUTBOUND CALL: you placed this call yourself and opened it by saying: "
+                    f"\"{greeting}\". The caller is answering you now, so carry on the conversation naturally."
+                )
 
         while not self._stop.is_set():
             if self._timed_out():
@@ -262,7 +272,7 @@ class CallSession:
             # Memories gathered at call start ride along in the system prompt; the brain runs
             # any tool calls (up to three rounds) and returns the final spoken line.
             reply = await self._brain.reply(
-                [dict(item) for item in self.history], text, memory_context=self._memory_context
+                [dict(item) for item in self.history], text, memory_context=self._prompt_context()
             )
             # Last line of defence before TTS: strip markdown, URLs and raw JSON from whatever
             # comes back, so only plain speakable prose is ever voiced.
@@ -316,6 +326,11 @@ class CallSession:
                 self._flush_input()
         else:
             self._flush_input()
+
+    def _prompt_context(self) -> str:
+        """Memories from call start, plus for outbound calls a note about the opening line already spoken."""
+        parts = [part for part in (self._memory_context, self._call_context) if part]
+        return "\n\n".join(parts)
 
     def _remember(self, user_text: str, reply: str) -> None:
         self.history.append({"role": "user", "content": user_text})

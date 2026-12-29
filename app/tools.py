@@ -23,6 +23,12 @@ MAX_TITLE_CHARS = 90
 MAX_SNIPPET_CHARS = 160
 MAX_SEARCH_CHARS = 520
 MAX_ECHO_CHARS = 160
+MAX_LISTED_REMINDERS = 5
+MAX_REMINDER_ECHO_CHARS = 90
+
+INVALID_REMINDER_TIME_MESSAGE = (
+    "I couldn't read that reminder time, sir. Use ISO format such as 2026-12-30T21:30 for Pakistan time."
+)
 
 
 # --------------------------------------------------------------------------- helpers
@@ -120,6 +126,125 @@ def forget_fact(keyword: str) -> str:
     if removed == 1:
         return "Forgotten."
     return f"Forgot {removed} matching memories."
+
+
+# --------------------------------------------------------------------------- reminders
+def _as_pkt(now: datetime | None = None) -> datetime:
+    moment = now if now is not None else datetime.now(timezone.utc)
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return moment.astimezone(PKT)
+
+
+def _clock_text(moment: datetime) -> str:
+    hour = moment.strftime("%I").lstrip("0") or "12"
+    return f"{hour}:{moment.strftime('%M %p')}"
+
+
+def _reminder_day_phrase(day, today) -> str:
+    delta = (day - today).days
+    if delta == 0:
+        return ""
+    if delta == 1:
+        return "tomorrow"
+    suffix = f" {day.year}" if day.year != today.year else ""
+    return f"{day.strftime('%A')}, {day.day} {day.strftime('%B')}{suffix}"
+
+
+def _when_phrase(moment: datetime, current: datetime) -> str:
+    if moment <= current:
+        return "due now"
+    clock = _clock_text(moment)
+    day_phrase = _reminder_day_phrase(moment.date(), current.date())
+    if not day_phrase:
+        return f"today at {clock}"
+    if day_phrase == "tomorrow":
+        return f"tomorrow at {clock}"
+    return f"on {day_phrase} at {clock}"
+
+
+def set_reminder(message: str, trigger_at_iso: str, *, now: datetime | None = None) -> str:
+    """Save a reminder for a future PKT time. Returns a short spoken confirmation."""
+    text = _shorten(_clean(message), memory.MAX_REMINDER_CHARS)
+    if not text:
+        return "I need to know what to remind you about, sir."
+    raw = str(trigger_at_iso or "").strip()
+    if not raw:
+        return "I need a time for that reminder, sir, for example 2026-12-30T21:30."
+    try:
+        trigger = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return INVALID_REMINDER_TIME_MESSAGE
+    if trigger.tzinfo is None:
+        trigger = trigger.replace(tzinfo=PKT)
+    trigger = trigger.astimezone(PKT)
+    current = _as_pkt(now)
+    if trigger <= current:
+        return "That reminder time has already passed, sir. Please give me a time in the future."
+    try:
+        reminder_id = memory.save_reminder(text, trigger.isoformat(timespec="seconds"))
+    except Exception as exc:
+        logger.warning("Could not save reminder (%s): %s", exc.__class__.__name__, exc)
+        return "Could not save that reminder right now, sir."
+    if reminder_id is None:
+        return "Could not save that reminder right now, sir."
+    day_phrase = _reminder_day_phrase(trigger.date(), current.date())
+    when = f"{day_phrase} at {_clock_text(trigger)}" if day_phrase else _clock_text(trigger)
+    return f"Reminder set for {when}."
+
+
+def list_reminders(*, now: datetime | None = None) -> str:
+    """Summarise pending reminders as one or two short spoken sentences, soonest first."""
+    try:
+        pending = memory.list_pending_reminders()
+    except Exception as exc:
+        logger.warning("Could not read reminders (%s): %s", exc.__class__.__name__, exc)
+        return "Could not read your reminders right now, sir."
+    if not pending:
+        return "You have no upcoming reminders, sir."
+    current = _as_pkt(now)
+    items: list[str] = []
+    for row in pending[:MAX_LISTED_REMINDERS]:
+        message = _shorten(_clean(row.get("message")), MAX_REMINDER_ECHO_CHARS)
+        try:
+            moment = datetime.fromisoformat(str(row.get("trigger_at_iso") or "").replace("Z", "+00:00"))
+        except ValueError:
+            moment = None
+        if moment is None:
+            when = "at an unknown time"
+        else:
+            if moment.tzinfo is None:
+                moment = moment.replace(tzinfo=PKT)
+            when = _when_phrase(moment.astimezone(PKT), current)
+        items.append(f"number {row['id']}, {message}, {when}")
+    extra = len(pending) - len(items)
+    if extra > 0:
+        listing = ", ".join(items) + f", and {extra} more"
+    elif len(items) == 1:
+        listing = items[0]
+    else:
+        listing = ", ".join(items[:-1]) + f", and {items[-1]}"
+    noun = "reminder" if len(pending) == 1 else "reminders"
+    return f"You have {len(pending)} {noun}: {listing}."
+
+
+def cancel_reminder(reminder_id: int) -> str:
+    """Delete a pending reminder by its number. Returns a short spoken confirmation."""
+    raw = str(reminder_id if reminder_id is not None else "").strip().lstrip("#")
+    if not raw.isdigit() or int(raw) <= 0:
+        return "Tell me the number of the reminder to cancel, sir."
+    rid = int(raw)
+    try:
+        pending = memory.list_pending_reminders()
+        if not any(row["id"] == rid for row in pending):
+            return f"I couldn't find a pending reminder with number {rid}, sir."
+        removed = memory.delete_reminder(rid)
+    except Exception as exc:
+        logger.warning("Could not cancel reminder (%s): %s", exc.__class__.__name__, exc)
+        return "Could not update your reminders right now, sir."
+    if not removed:
+        return f"I couldn't find a pending reminder with number {rid}, sir."
+    return f"Cancelled reminder number {rid}, sir."
 
 
 # --------------------------------------------------------------------------- schemas
@@ -235,6 +360,59 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "set_reminder",
+            "description": "Set a proactive reminder: when it is due, JARVIS will call the caller's phone and remind them. The reminder time must be an ISO 8601 timestamp in Pakistan time (Asia/Karachi). If the caller gives a relative time like 'in 5 minutes' or 'tonight at 10', always call get_current_time first and work out the exact date and time before calling this tool.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "message": {
+                        "type": "string",
+                        "description": "What to remind the caller about, as a short phrase, for example 'take your medicine' or 'call the dentist'.",
+                    },
+                    "trigger_at_iso": {
+                        "type": "string",
+                        "description": "When to call and remind them, in ISO 8601 local Pakistan time (24-hour clock), for example '2026-12-30T21:30' or '2026-12-30T21:30:00+05:00'.",
+                    },
+                },
+                "required": ["message", "trigger_at_iso"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "list_reminders",
+            "description": "List the caller's pending reminders with their numbers and Pakistan times. Use when the caller asks what reminders they have set, when one is due, or before cancelling one.",
+            "parameters": {
+                "type": "object",
+                "properties": {},
+                "required": [],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "cancel_reminder",
+            "description": "Cancel a pending reminder by its number so JARVIS will not call about it. Use list_reminders first if you are unsure of the number.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "reminder_id": {
+                        "type": "integer",
+                        "description": "The reminder's number from list_reminders (or from when it was set).",
+                    },
+                },
+                "required": ["reminder_id"],
+                "additionalProperties": False,
+            },
+        },
+    },
 ]
 
 TOOL_EXECUTORS: dict[str, Callable[..., str]] = {
@@ -244,6 +422,9 @@ TOOL_EXECUTORS: dict[str, Callable[..., str]] = {
     "forget_fact": forget_fact,
     "list_calendar_events": calendar_tool.list_calendar_events,
     "create_calendar_event": calendar_tool.create_calendar_event,
+    "set_reminder": set_reminder,
+    "list_reminders": list_reminders,
+    "cancel_reminder": cancel_reminder,
 }
 
 
@@ -274,6 +455,12 @@ async def run_tool(name: str, arguments: dict | None = None) -> str:
                 args.get("start_iso", ""),
                 args.get("duration_minutes", 30),
             )
+        if name == "set_reminder":
+            return await asyncio.to_thread(set_reminder, args.get("message", ""), args.get("trigger_at_iso", ""))
+        if name == "list_reminders":
+            return await asyncio.to_thread(list_reminders)
+        if name == "cancel_reminder":
+            return await asyncio.to_thread(cancel_reminder, args.get("reminder_id"))
     except Exception as exc:  # pragma: no cover - executors already catch; belt and braces
         logger.warning("Tool %s failed (%s): %s", name, exc.__class__.__name__, exc)
         return f"The {name} tool failed."
