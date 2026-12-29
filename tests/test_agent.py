@@ -13,6 +13,7 @@ from app.agent import (
     TURN_ERROR_TEXT,
     CallSession,
     outbound_call_context,
+    outbound_email_context,
     outbound_reminder_context,
 )
 from app.audio import FRAME_BYTES, AudioBridge
@@ -123,7 +124,7 @@ class Harness:
 
     def __init__(
         self, settings, brain, tts, phrases=None, *, direction="inbound", initial_message="",
-        reminder_message="", clock=None,
+        reminder_message="", email_context=None, clock=None,
     ) -> None:
         self.brain = brain
         self.tts = tts
@@ -139,6 +140,7 @@ class Harness:
             direction=direction,
             initial_message=initial_message,
             reminder_message=reminder_message,
+            email_context=email_context,
             on_hangup=self._on_hangup,
             frame_interval=self.FRAME_INTERVAL,
             clock=clock,
@@ -716,6 +718,120 @@ async def test_outbound_reminder_note_survives_history_trimming():
         {"role": "assistant", "content": "A2"},
     ]
     assert brain.reply_calls[1][0][0] == {"role": "system", "content": note}
+
+
+EMAIL_RECORD = {
+    "message_id": "<abc123@example.com>",
+    "mailbox": "Work",
+    "sender": "Ali Khan <ali@example.com>",
+    "subject": "Dinner tonight?",
+    "date": "Tue, 29 Dec 2026 18:00:00 +0500",
+    "important": True,
+    "summary": "Ali asked if you are free for dinner tonight.",
+}
+EMAIL_OPENER = "Hey Ghilmaan, Ali emailed about dinner tonight."
+
+
+async def test_outbound_email_call_starts_with_the_exact_email_note():
+    settings = fast_settings()
+    opener = EMAIL_OPENER
+    reply = "It was Ali Khan, asking if you are free for dinner tonight."
+    tts = FakeTTS(seconds=0.25, tags={opener: TAG_GREETING, reply: TAG_REPLY})
+    brain = FakeBrain(transcripts=["who sent it?"], replies=[reply])
+    record = dict(EMAIL_RECORD)
+    h = Harness(
+        settings, brain, tts, direction="outbound", initial_message=opener, email_context=record
+    )
+    await h.start()
+    assert await h.wait_listening()
+    assert tts.calls == [opener]  # the LLM-written opener is spoken first via TTS
+
+    expected_note = (
+        "You placed this outbound call because an important email just arrived in Ghilmaan's Work mailbox. "
+        "It is from Ali Khan <ali@example.com>, subject 'Dinner tonight?', message ID <abc123@example.com>. "
+        "Summary: Ali asked if you are free for dinner tonight. "
+        f"You already opened the call by saying: '{opener}'. "
+        "If Ghilmaan asks who sent it, tell him the sender and the summary; if he asks you to reply, compose the "
+        "email with send_email from the Work mailbox and pass in_reply_to as the message ID <abc123@example.com>."
+    )
+    assert outbound_email_context(record, opener) == expected_note
+    assert h.session.history == [
+        {"role": "system", "content": expected_note},
+        {"role": "assistant", "content": opener},
+    ]
+
+    await h.say(speech(0.3))
+    assert await wait_until(lambda: TAG_REPLY in h.tags(), 4.0)
+    assert await h.wait_listening()
+    await h.stop()
+
+    history_for_reply, text_for_reply = brain.reply_calls[0]
+    assert text_for_reply == "who sent it?"
+    # The model sees the email details, the Message-ID and the opener before the caller's question.
+    assert history_for_reply == [
+        {"role": "system", "content": expected_note},
+        {"role": "assistant", "content": opener},
+    ]
+    assert h.session.history == [
+        {"role": "system", "content": expected_note},
+        {"role": "assistant", "content": opener},
+        {"role": "user", "content": "who sent it?"},
+        {"role": "assistant", "content": reply},
+    ]
+    assert h.session.transcript == [("who sent it?", reply)]
+    assert brain.memory_contexts == [""]  # the email context lives in history, not in memories
+
+
+async def test_outbound_email_note_survives_history_trimming_and_wins_over_reminder():
+    settings = fast_settings(MAX_HISTORY_MESSAGES="2")
+    opener = EMAIL_OPENER
+    tts = FakeTTS(seconds=0.2, tags={opener: TAG_GREETING, "A1": TAG_REPLY, "A2": TAG_REPLY_2})
+    brain = FakeBrain(transcripts=["Q1", "Q2"], replies=["A1", "A2"])
+    h = Harness(
+        settings, brain, tts, direction="outbound", initial_message=opener,
+        reminder_message="take your medicine",  # must not override the email note
+        email_context=dict(EMAIL_RECORD),
+    )
+    await h.start()
+    assert await h.wait_listening()
+    await h.say(speech(0.3))
+    assert await wait_until(lambda: TAG_REPLY in h.tags(), 4.0)
+    assert await h.wait_listening()
+    await h.say(speech(0.3))
+    assert await wait_until(lambda: TAG_REPLY_2 in h.tags(), 4.0)
+    assert await h.wait_listening()
+    await h.stop()
+
+    note = outbound_email_context(EMAIL_RECORD, opener)
+    # Only the back-and-forth is trimmed; the email reason for the call stays pinned at the front.
+    assert h.session.history == [
+        {"role": "system", "content": note},
+        {"role": "user", "content": "Q2"},
+        {"role": "assistant", "content": "A2"},
+    ]
+    assert brain.reply_calls[1][0][0] == {"role": "system", "content": note}
+    assert "Reminder" not in note and "message ID <abc123@example.com>" in note
+
+
+async def test_outbound_email_context_cleans_whitespace_and_falls_back_on_missing_fields():
+    record = {
+        "mailbox": "  Work\n Mailbox ",
+        "sender": "Ali   Khan",
+        "subject": "Dinner\t tonight?",
+        "message_id": " <id@example.com> ",
+        "summary": "Ali asked   about dinner.",
+    }
+    note = outbound_email_context(record, "  Hey   Ghilmaan,   check your mail.\n")
+    assert "in Ghilmaan's Work Mailbox mailbox." in note
+    assert "It is from Ali Khan, subject 'Dinner tonight?', message ID <id@example.com>." in note
+    assert "Summary: Ali asked about dinner." in note
+    assert "You already opened the call by saying: 'Hey Ghilmaan, check your mail.'." in note
+    assert "send_email from the Work Mailbox mailbox and pass in_reply_to as the message ID <id@example.com>" in note
+
+    sparse = outbound_email_context({}, "")
+    assert "in Ghilmaan's inbox mailbox." in sparse
+    assert "It is from unknown sender, subject '(no subject)', message ID unknown." in sparse
+    assert outbound_email_context("not a dict", None).startswith("You placed this outbound call")
 
 
 async def test_inbound_greeting_is_not_treated_as_an_outbound_opener():

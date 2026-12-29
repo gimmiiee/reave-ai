@@ -8,9 +8,11 @@ import pytest
 
 from app import memory
 from app.brain import (
+    EMAIL_CALL_INSTRUCTION,
     GROQ_BASE_URL,
     ISLAMABAD_LAT,
     ISLAMABAD_LON,
+    MAX_EMAIL_OPENER_CHARS,
     MAX_REMINDER_OPENER_CHARS,
     MAX_TOOL_ROUNDS,
     REMINDER_CALL_INSTRUCTION,
@@ -21,6 +23,7 @@ from app.brain import (
     normalize_pc_command,
     reminder_fallback_opener,
 )
+from app.email_watcher import email_fallback_opener
 from conftest import silence_pcm
 
 WEATHER_URL = "https://weather.test/v1/forecast"
@@ -152,6 +155,7 @@ async def test_reply_plain_and_payload_shape():
     assert [tool["function"]["name"] for tool in payload["tools"]] == [
         "get_weather", "pc_command", "get_current_time", "web_search", "remember_fact", "forget_fact",
         "list_calendar_events", "create_calendar_event", "set_reminder", "list_reminders", "cancel_reminder",
+        "check_emails", "send_email",
     ]
     roles = [message["role"] for message in payload["messages"]]
     assert roles == ["system", "user", "assistant", "user"]
@@ -620,12 +624,13 @@ def test_clean_reply_removes_urls_markdown_and_raw_json():
     assert clean_reply("2026. A fine year, sir.") == "2026. A fine year, sir."
 
 
-def test_system_prompt_describes_all_eleven_tools():
+def test_system_prompt_describes_all_thirteen_tools():
     prompt = " ".join(SYSTEM_PROMPT.split())
     for name in (
         "get_weather", "pc_command", "get_current_time", "web_search", "remember_fact", "forget_fact",
         "list_calendar_events", "create_calendar_event",
         "set_reminder", "list_reminders", "cancel_reminder",
+        "check_emails", "send_email",
     ):
         assert name in prompt
     assert "never speak URLs, JSON, result keys, code or markdown" in prompt
@@ -795,3 +800,211 @@ def test_system_prompt_has_caller_name_and_memory_update_rules():
         in prompt
     )
     assert "confirm briefly in one short sentence" in prompt
+
+
+# --------------------------------------------------------------------------- email tools and call opener
+def test_system_prompt_has_email_rules_and_send_confirmation():
+    prompt = " ".join(SYSTEM_PROMPT.split())
+    assert "12. check_emails" in prompt and "13. send_email" in prompt
+    # Checking mail: examples and the single-mailbox hint, with a plain answer when unconfigured.
+    assert '"any important emails?"' in prompt and '"did anyone email me?"' in prompt
+    assert "Pass mailbox_name only when the caller names a specific mailbox" in prompt
+    assert "never read out raw tool output, email addresses or long subjects" in prompt
+    assert "If the tool says email is not set up, say so plainly." in prompt
+    # Sending mail: verbal confirmation of every detail before any send.
+    assert "CONFIRM FIRST" in prompt
+    assert "always repeat back verbally the sender mailbox, the recipient's email address, the subject" in prompt
+    assert "and a one-sentence summary of the message, and ask the caller to confirm" in prompt
+    assert "Call send_email only after the caller clearly agrees." in prompt
+    assert "If they correct any detail, read the corrected details back and confirm again." in prompt
+    assert "same mailbox and pass that email's Message-ID as in_reply_to" in prompt
+    assert "both are given in the call context" in prompt
+    assert 'for example "Sent, sir."' in prompt
+    assert "if it fails, say plainly that it could not be sent" in prompt.lower()
+
+
+def test_email_call_instruction_matches_the_brief():
+    assert EMAIL_CALL_INSTRUCTION == (
+        "You are calling Ghilmaan (spelled Ghilman, pronounced Ghilmaan) because an important email just arrived "
+        "in one of his mailboxes. Open the call casually and naturally like a real assistant or friend in 1 short "
+        "spoken sentence that mentions the mailbox, who sent the email and the gist of what they want (no robotic "
+        "prefix, vary your wording naturally each time, and no markdown, symbols or email addresses)."
+    )
+
+
+async def test_compose_email_opener_sends_details_and_pkt_time_to_groq():
+    seen = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append((request.url.path, json.loads(request.content)))
+        return chat_response('  "Hey Ghilmaan, Ali just emailed your Work inbox about dinner tonight."  ')
+
+    brain = make_brain(handler)
+    opener = await brain.compose_email_opener(
+        "Ali asked if you are free for dinner tonight.",
+        mailbox="Work", sender="Ali Khan <ali@example.com>", subject="Dinner tonight?", now=REMINDER_NOW,
+    )
+    assert opener == "Hey Ghilmaan, Ali just emailed your Work inbox about dinner tonight."
+    path, payload = seen[0]
+    assert path == "/openai/v1/chat/completions"
+    assert payload["model"] == "openai/gpt-oss-20b"
+    assert "tools" not in payload and "tool_choice" not in payload
+    assert payload["temperature"] == 0.95
+    assert payload["max_tokens"] == 90
+    roles = [message["role"] for message in payload["messages"]]
+    assert roles == ["system", "user"]
+    assert payload["messages"][0]["content"] == EMAIL_CALL_INSTRUCTION
+    user = payload["messages"][1]["content"]
+    assert 'Mailbox: "Work"' in user
+    assert 'Sender: "Ali Khan <ali@example.com>"' in user
+    assert 'Email subject: "Dinner tonight?"' in user
+    assert 'Email summary: "Ali asked if you are free for dinner tonight."' in user
+    assert "The current date and time in Pakistan is Tuesday, 29 December 2026, 9:30 PM PKT." in user
+
+
+async def test_compose_email_opener_cleans_markup_and_defaults_blank_details():
+    seen: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(json.loads(request.content))
+        return chat_response("**Hey Ghilmaan!** Check your [Work inbox](https://mail.example.com/x) " + SUN)
+
+    brain = make_brain(handler)
+    opener = await brain.compose_email_opener("  Ali   asked about dinner.  ", mailbox=" Work\nMailbox ")
+    assert opener == "Hey Ghilmaan! Check your Work inbox"
+    assert "**" not in opener and "http" not in opener and SUN not in opener
+    user = seen[0]["messages"][1]["content"]
+    assert 'Mailbox: "Work Mailbox"' in user
+    assert 'Sender: "someone"' in user  # missing details are never sent as blanks
+    assert 'Email subject: ""' in user
+    assert 'Email summary: "Ali asked about dinner."' in user
+
+
+async def test_compose_email_opener_uses_casual_fallback_on_failure_or_empty_reply():
+    summary = "Ali asked if you are free for dinner tonight."
+    sender = "Ali Khan <ali@example.com>"
+    fallback = email_fallback_opener("Work", sender, summary)
+    assert fallback == "Hey Ghilmaan, quick heads-up from your Work mailbox: Ali asked if you are free for dinner tonight."
+    assert fallback.startswith("Hey Ghilmaan") and len(fallback) <= MAX_EMAIL_OPENER_CHARS
+
+    def unauthorized(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(401, json={"error": {"message": "Invalid API Key"}})
+
+    brain = make_brain(unauthorized)
+    assert await brain.compose_email_opener(summary, mailbox="Work", sender=sender, now=REMINDER_NOW) == fallback
+
+    for content in ("   ", '{"opener": "hi"}', '{"opener": "hi"} trailing'):
+        brain = make_brain(lambda request, content=content: chat_response(content))
+        assert await brain.compose_email_opener(summary, mailbox="Work", sender=sender, now=REMINDER_NOW) == fallback
+
+    # No summary: a plain heads-up naming the mailbox, or a generic one when even that is missing.
+    assert email_fallback_opener("Work", sender, "  ") == (
+        "Hey Ghilmaan, you have an important email from Ali Khan <ali@example.com> in your Work mailbox."
+    )
+    assert email_fallback_opener("", "", "") == (
+        "Hey Ghilmaan, you have an important email from someone in your inbox mailbox."
+    )
+
+
+async def test_compose_email_opener_keeps_the_line_short_and_retries_once_on_rate_limit(monkeypatch):
+    long_line = "Hey Ghilmaan, an important email just arrived from Ali. " * 12
+
+    def long_handler(request: httpx.Request) -> httpx.Response:
+        return chat_response(long_line)
+
+    brain = make_brain(long_handler)
+    opener = await brain.compose_email_opener("something", mailbox="Work", sender="Ali", now=REMINDER_NOW)
+    assert 0 < len(opener) <= MAX_EMAIL_OPENER_CHARS == 240
+
+    calls = []
+    sleeps: list[float] = []
+
+    def rate_limited_handler(request: httpx.Request) -> httpx.Response:
+        calls.append(json.loads(request.content))
+        if len(calls) == 1:
+            return httpx.Response(429, json={"error": {"message": "Rate limit reached"}})
+        return chat_response("Hey Ghilmaan, Ali emailed your inbox about dinner tonight.")
+
+    import app.brain as brain_module
+
+    async def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+
+    monkeypatch.setattr(brain_module.asyncio, "sleep", fake_sleep)
+    brain = make_brain(rate_limited_handler)
+    opener = await brain.compose_email_opener("Ali asked about dinner.", mailbox="Work", now=REMINDER_NOW)
+    assert opener == "Hey Ghilmaan, Ali emailed your inbox about dinner tonight."
+    assert len(calls) == 2 and sleeps == [1.5]
+
+
+async def test_brain_routes_email_tools_through_the_local_tool_runner(monkeypatch):
+    from app import tools
+
+    checked: list = []
+    sent: list = []
+
+    def fake_check(mailbox_name=None):
+        checked.append(mailbox_name)
+        return "No important unread emails in the Work mailbox in the last 24 hours, sir."
+
+    def fake_send(mailbox_name, to_address, subject, body, in_reply_to=None):
+        sent.append((mailbox_name, to_address, subject, body, in_reply_to))
+        return "Sent the reply to ali@example.com from the Work mailbox: Re: Dinner tonight?."
+
+    monkeypatch.setattr(tools, "check_emails", fake_check)
+    monkeypatch.setattr(tools, "send_email", fake_send)
+    brain = make_brain(lambda request: httpx.Response(500))
+
+    assert await brain.run_tool("check_emails", {"mailbox_name": "Work"}) == (
+        "No important unread emails in the Work mailbox in the last 24 hours, sir."
+    )
+    assert await brain.run_tool("send_email", {
+        "mailbox_name": "Work", "to_address": "ali@example.com", "subject": "Re: Dinner tonight?",
+        "body": "Yes, eight works.", "in_reply_to": "<abc123@example.com>",
+    }) == "Sent the reply to ali@example.com from the Work mailbox: Re: Dinner tonight?."
+    assert checked == ["Work"]
+    assert sent == [("Work", "ali@example.com", "Re: Dinner tonight?", "Yes, eight works.", "<abc123@example.com>")]
+
+
+async def test_reply_can_call_send_email_and_speaks_the_tool_result(monkeypatch):
+    from app import tools
+
+    sent: list = []
+
+    def fake_send(mailbox_name, to_address, subject, body, in_reply_to=None):
+        sent.append((mailbox_name, to_address, subject, body, in_reply_to))
+        return "Sent the reply to ali@example.com from the Work mailbox: Re: Dinner tonight?."
+
+    monkeypatch.setattr(tools, "send_email", fake_send)
+    requests: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        requests.append(payload)
+        if len(requests) == 1:
+            return chat_response(tool_calls=[tool_call("send_email", {
+                "mailbox_name": "Work", "to_address": "ali@example.com", "subject": "Re: Dinner tonight?",
+                "body": "Yes, eight works.", "in_reply_to": "<abc123@example.com>",
+            })])
+        return chat_response("Sent, sir.")
+
+    brain = make_brain(handler)
+    note = (
+        "You placed this outbound call because an important email just arrived in Ghilmaan's Work mailbox. "
+        "It is from Ali Khan <ali@example.com>, subject 'Dinner tonight?', message ID <abc123@example.com>. "
+        "Summary: Ali asked if you are free for dinner tonight. You already opened the call by saying: "
+        "'Hey Ghilmaan, Ali emailed about dinner.'"
+    )
+    history = [
+        {"role": "system", "content": note},
+        {"role": "assistant", "content": "Hey Ghilmaan, Ali emailed about dinner."},
+    ]
+    reply = await brain.reply(history, "yes reply and tell him eight works")
+    assert reply == "Sent, sir."
+    assert sent == [("Work", "ali@example.com", "Re: Dinner tonight?", "Yes, eight works.", "<abc123@example.com>")]
+    assert len(requests) == 2
+    # The email context note travels in the system prompt so the model can reuse the message id.
+    assert note in requests[0]["messages"][0]["content"]
+    tool_messages = [m for m in requests[1]["messages"] if m["role"] == "tool"]
+    assert len(tool_messages) == 1
+    assert tool_messages[0]["content"] == "Sent the reply to ali@example.com from the Work mailbox: Re: Dinner tonight?."

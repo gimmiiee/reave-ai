@@ -14,6 +14,7 @@ import httpx
 
 from . import tools
 from .audio import pcm_to_wav
+from .email_watcher import email_fallback_opener
 
 logger = logging.getLogger("jarvis.brain")
 
@@ -29,12 +30,21 @@ WHISPER_PROMPT = "Caller name is Ghilman (pronounced Ghilmaan). Assistant name i
 MAX_REPLY_CHARS = 700
 MAX_TOOL_ROUNDS = 3  # tool-calling rounds per turn; one final plain-answer round follows
 MAX_REMINDER_OPENER_CHARS = 240
+MAX_EMAIL_OPENER_CHARS = 240
 
 # The brief given to Groq when a reminder fires so the outbound call opens like a real person, not a robot.
 REMINDER_CALL_INSTRUCTION = (
     "You are calling Ghilmaan (spelled Ghilman, pronounced Ghilmaan) to remind him about something he asked "
     "you to nudge him on. Open the call casually and naturally like a real assistant or friend in 1 short "
     "spoken sentence (no robotic 'Reminder:' prefix, vary your wording naturally each time, and no markdown or symbols)."
+)
+
+# The brief given to Groq when an important email arrives and JARVIS calls to announce it.
+EMAIL_CALL_INSTRUCTION = (
+    "You are calling Ghilmaan (spelled Ghilman, pronounced Ghilmaan) because an important email just arrived "
+    "in one of his mailboxes. Open the call casually and naturally like a real assistant or friend in 1 short "
+    "spoken sentence that mentions the mailbox, who sent the email and the gist of what they want (no robotic "
+    "prefix, vary your wording naturally each time, and no markdown, symbols or email addresses)."
 )
 
 WEATHER_CODES = {
@@ -110,6 +120,12 @@ TOOLS - USE THEM WHENEVER THEY APPLY
    - Use when the caller asks what reminders they have set or when the next one is, or before cancelling one. Summarise them briefly with their numbers and times.
 11. cancel_reminder
    - Use when the caller wants to cancel a reminder. Pass its number; call list_reminders first if you do not know it. Confirm briefly once it is cancelled.
+12. check_emails
+   - Use when the caller asks about their email, for example "any important emails?", "did anyone email me?" or "check my work mail". Pass mailbox_name only when the caller names a specific mailbox; otherwise leave it empty to check every configured mailbox. Report only the important messages, one short sentence each with the sender and the gist; never read out raw tool output, email addresses or long subjects. If the tool says email is not set up, say so plainly.
+13. send_email
+   - Use to send a new email or reply when the caller asks, for example "email Ali that I will be late" or "reply to that email and tell him yes".
+   - CONFIRM FIRST: before calling send_email, always repeat back verbally the sender mailbox, the recipient's email address, the subject and a one-sentence summary of the message, and ask the caller to confirm. Call send_email only after the caller clearly agrees. If they correct any detail, read the corrected details back and confirm again.
+   - When replying to an email JARVIS announced, send from the same mailbox and pass that email's Message-ID as in_reply_to; both are given in the call context. After the tool confirms, say briefly that it was sent, for example "Sent, sir." If it fails, say plainly that it could not be sent.
 - Tool results are raw data for you and are never lines to read aloud: never speak URLs, JSON, result keys, code or markdown. Turn what you learn into plain, natural spoken sentences.
 
 GENERAL BEHAVIOUR
@@ -560,6 +576,66 @@ class JarvisBrain:
         if not opener:
             return reminder_fallback_opener(reminder)
         return _truncate_for_speech(opener, MAX_REMINDER_OPENER_CHARS)
+
+    # ------------------------------------------------------------------ email call opener
+    async def compose_email_opener(
+        self,
+        summary: str,
+        *,
+        mailbox: str = "",
+        sender: str = "",
+        subject: str = "",
+        now: datetime | None = None,
+    ) -> str:
+        """Write the natural one-line opener for an email announcement call. Never raises.
+
+        The opener mentions the mailbox, the sender and the gist of the email. If Groq fails or
+        returns nothing speakable, a casual fallback line built from the same details is used.
+        """
+        summary_text = " ".join(str(summary or "").split())[:500]
+        mailbox_text = " ".join(str(mailbox or "").split())[:60] or "inbox"
+        sender_text = " ".join(str(sender or "").split())[:120] or "someone"
+        subject_text = " ".join(str(subject or "").split())[:140]
+        moment = now if now is not None else datetime.now(timezone.utc)
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=timezone.utc)
+        current_time = tools.get_current_time(moment)
+        payload: dict[str, Any] = {
+            "model": self.chat_model,
+            "messages": [
+                {"role": "system", "content": EMAIL_CALL_INSTRUCTION},
+                {
+                    "role": "user",
+                    "content": (
+                        f'Mailbox: "{mailbox_text}"\n'
+                        f'Sender: "{sender_text}"\n'
+                        f'Email subject: "{subject_text}"\n'
+                        f'Email summary: "{summary_text}"\n'
+                        f"The current date and time in Pakistan is {current_time}."
+                    ),
+                },
+            ],
+            "temperature": 0.95,
+            "max_tokens": 90,
+        }
+        opener = ""
+        try:
+            response = await self._post(
+                f"{self._groq_base_url}/chat/completions", what="the email call", json_body=payload
+            )
+            try:
+                data = response.json()
+            except ValueError:
+                data = None
+            choices = data.get("choices") if isinstance(data, dict) else None
+            message_obj = choices[0].get("message") if choices and isinstance(choices[0], dict) else None
+            content = message_obj.get("content") if isinstance(message_obj, dict) else None
+            opener = clean_reply(content if isinstance(content, str) else "")
+        except BrainError as exc:
+            logger.warning("Could not write an email opener (%s); using the plain fallback", exc)
+        if not opener:
+            return email_fallback_opener(mailbox_text, sender_text, summary_text)
+        return _truncate_for_speech(opener, MAX_EMAIL_OPENER_CHARS)
 
     def _system_message(self, memory_context: str = "", extra_instructions: list[str] | None = None) -> str:
         """Build the system prompt for one model call.

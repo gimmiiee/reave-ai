@@ -6,8 +6,9 @@ A small, Docker-ready Python service that turns JARVIS into a real phone caller.
 - When something triggers `POST /call` (an n8n workflow, a cron job, a script), it rings **your own Linphone account**, reads the message aloud when you answer, and then stays on the line for a normal back-and-forth conversation.
 - You can also call the JARVIS account from Linphone and it answers and greets you.
 - Speech-to-text and the conversation use **Groq** (Whisper `whisper-large-v3-turbo` + `openai/gpt-oss-20b`); the voice is **Fish Audio** (`s3-pro-free`). Both APIs are called over plain HTTPS, so the container needs no microphone, sound card or PulseAudio.
-- Tools the model can use in real time: `get_weather` (Open-Meteo, Islamabad), `pc_command` (forwards a command to your Windows laptop's Local PC Bridge, the same bridge the PWA uses), `get_current_time` (date and time in Pakistan, PKT), `web_search` (live web results via `ddgs`), `remember_fact` and `forget_fact`, `list_calendar_events` and `create_calendar_event` for Google Calendar (service account), and `set_reminder`, `list_reminders` and `cancel_reminder` for proactive reminder calls.
+- Tools the model can use in real time: `get_weather` (Open-Meteo, Islamabad), `pc_command` (forwards a command to your Windows laptop's Local PC Bridge, the same bridge the PWA uses), `get_current_time` (date and time in Pakistan, PKT), `web_search` (live web results via `ddgs`), `remember_fact` and `forget_fact`, `list_calendar_events` and `create_calendar_event` for Google Calendar (service account), `set_reminder`, `list_reminders` and `cancel_reminder` for proactive reminder calls, and `check_emails` and `send_email` for your configured mailboxes.
 - **Proactive reminders:** ask JARVIS to remind you of something ("remind me to take my medicine at 9:30 tonight"). A background check every 30 seconds rings `TARGET_SIP_URI` when the time comes, opens the call with a casual line written by Groq (not a robotic "Reminder:" message), and stays on the line so you can say "snooze it 10 minutes" or "got it, thanks".
+- **Email monitoring and sending:** connect one or more IMAP/SMTP mailboxes with `EMAIL_ACCOUNTS_JSON`. Every 5 minutes JARVIS checks unread mail from the last 24 hours and asks Groq to triage each new message, ignoring promos, newsletters and automated noise. When an important email arrives (and no call is active), he rings `TARGET_SIP_URI` with a casual one-sentence opener naming the mailbox, sender and gist, and stays on the line so you can ask "who sent it?" or say "reply to that and tell him yes". During any call, "any important emails?" uses `check_emails`, and `send_email` sends a new mail or reply only after repeating back the mailbox, recipient, subject and summary for you to confirm.
 - **Persistent memory:** facts the caller asks JARVIS to remember are stored in a small SQLite database at `data/memory.db` (the `jarvis-data` volume in Docker). They are injected into the system prompt at the start of every call. On startup any old memory mentioning the "Rilman" mishearing is replaced with "The user's name is spelled Ghilman and pronounced Ghilmaan."
 
 Everything runs headless: SIP/RTP goes through PJSIP (pjsua2) with a null sound device, and audio is bridged directly as 16 kHz mono PCM.
@@ -67,6 +68,9 @@ TARGET_SIP_URI=sip:your_personal_username@sip.linphone.org
 # Google Calendar via a service account. Leave unset to disable the calendar tools.
 GOOGLE_CALENDAR_ID=your-calendar-id@group.calendar.google.com
 GOOGLE_CALENDAR_CREDENTIALS_JSON=/path/inside/container/to/service-account.json
+
+# Email monitoring, triage and sending. Leave unset to disable the email tools and calls.
+EMAIL_ACCOUNTS_JSON=[{"name":"Work","imap_host":"imap.example.com","smtp_host":"smtp.example.com","user":"you@example.com","pass":"app-password"}]
 ```
 
 ### Google Calendar (optional)
@@ -171,19 +175,19 @@ Add an **HTTP Request** node:
 ## 6. What happens on a call
 
 1. **Inbound (you call JARVIS):** the call is answered immediately, JARVIS speaks `GREETING` (`JARVIS here, sir. How may I help?`) from the startup phrase cache, so answering never waits for a live Fish Audio request. A second simultaneous call gets "486 Busy Here".
-2. **Outbound (`POST /call`):** JARVIS speaks `message` as soon as you answer. Proactive reminder calls work the same way, except the first line is written by Groq for that reminder (see section 7).
+2. **Outbound (`POST /call`):** JARVIS speaks `message` as soon as you answer. Proactive reminder calls and important-email announcement calls work the same way, except the first line is written by Groq for that reminder or email (see sections 7 and 8).
 3. **Listening:** voice activity detection cuts an utterance after about `VAD_SILENCE_MS` (750 ms) of silence, so mid-sentence pauses are not treated as the end of a turn. The PCM is sent to Groq Whisper with a `prompt` name hint (`Caller name is Ghilman (pronounced Ghilmaan). Assistant name is JARVIS.`) so "Ghilman" is not misheard.
    - In speech JARVIS calls the caller "Ghilmaan" (natural pronunciation) and only spells out "G-H-I-L-M-A-N" when asked. When a remembered fact changes, he calls `forget_fact` on the old value and `remember_fact` with the new one, then confirms in one short sentence.
-4. **Thinking:** the LLM may call tools in real time - `get_weather`, `pc_command`, `get_current_time`, `web_search`, `remember_fact`, `forget_fact`, `list_calendar_events`, `create_calendar_event`, `set_reminder`, `list_reminders` or `cancel_reminder` - for up to 3 tool rounds per turn, then answers in plain prose. JARVIS waits quietly and goes straight into the actual reply. Optionally set `ACK_ENABLED=true` and, if thinking takes longer than `ACK_DELAY_MS` / `FILLER_DELAY_MS`, he plays two pre-rendered phrases ("Yes, sir." then "One moment, sir.") from the cache in `/app/data` so the line never goes quiet.
+4. **Thinking:** the LLM may call tools in real time - `get_weather`, `pc_command`, `get_current_time`, `web_search`, `remember_fact`, `forget_fact`, `list_calendar_events`, `create_calendar_event`, `set_reminder`, `list_reminders`, `cancel_reminder`, `check_emails` or `send_email` - for up to 3 tool rounds per turn, then answers in plain prose. JARVIS waits quietly and goes straight into the actual reply. Optionally set `ACK_ENABLED=true` and, if thinking takes longer than `ACK_DELAY_MS` / `FILLER_DELAY_MS`, he plays two pre-rendered phrases ("Yes, sir." then "One moment, sir.") from the cache in `/app/data` so the line never goes quiet.
 5. **Speaking:** the reply (1-2 short sentences) is cleaned so no markdown, URLs or raw JSON can be spoken, then synthesised by Fish Audio, converted to 16 kHz PCM by ffmpeg and streamed into the call.
 6. **Barge-in:** if you start talking while JARVIS is speaking (600 ms of speech), playback stops and what you said is treated as the next question.
 7. **Errors:** a tool/API failure is spoken as a short apology and is not remembered in the conversation history. The call stays up. The call ends automatically after `MAX_CALL_MINUTES` (30) or when either side hangs up.
 
-History keeps the last `MAX_HISTORY_MESSAGES` (16) messages per call. The only things that carry over between calls are the facts stored in `data/memory.db` (table `memories`, written by `remember_fact` and removed by `forget_fact`) and pending reminders (table `reminders`); delete that file or the `jarvis-data` volume to wipe them.
+History keeps the last `MAX_HISTORY_MESSAGES` (16) messages per call. The only things that carry over between calls are the facts stored in `data/memory.db` (table `memories`, written by `remember_fact` and removed by `forget_fact`) pending reminders (table `reminders`) and already-triaged email Message-IDs (table `seen_emails`); delete that file or the `jarvis-data` volume to wipe them.
 
 ### Groq rate limits
 
-Every Groq request (speech recognition, chat and the reminder opener) goes through one wrapper that retries once on a 429 rate limit after a 1.5 second pause (server errors and network blips get a shorter 0.8 second pause). If the retry is rate-limited too, the request gives up politely: a chat turn speaks the short apology, and a reminder call falls back to the plain opener.
+Every Groq request (speech recognition, chat and the reminder or email opener) goes through one wrapper that retries once on a 429 rate limit after a 1.5 second pause (server errors and network blips get a shorter 0.8 second pause). If the retry is rate-limited too, the request gives up politely: a chat turn speaks the short apology, and a reminder or email call falls back to its plain opener. Background email triage calls Groq directly without the retry; if that request fails or the answer is unreadable, the email is recorded as not important and skipped rather than announced.
 
 ## 7. Proactive reminders
 
@@ -204,7 +208,7 @@ During any call, `list_reminders` reads out the pending reminders ("number 1, Ca
 
 | Variable | Default | Notes |
 | --- | --- | --- |
-| `TARGET_SIP_URI` | `sip:ghilman@sip.linphone.org` | Who reminder calls ring. Shorthand `name` becomes `sip:name@sip.linphone.org`. Optional |
+| `TARGET_SIP_URI` | `sip:ghilman@sip.linphone.org` | Who reminder and email announcement calls ring. Shorthand `name` becomes `sip:name@sip.linphone.org`. Optional |
 
 Reminder calls rely on the same SIP account and API keys as everything else; set `TARGET_SIP_URI` if your Linphone username is not `ghilman`.
 
@@ -220,6 +224,50 @@ Reminder calls rely on the same SIP account and API keys as everything else; set
 
 ---
 
+## 8. Email (IMAP monitoring, triage and sending)
+
+Set `EMAIL_ACCOUNTS_JSON` to a JSON list of the mailboxes JARVIS should watch and send from:
+
+```dotenv
+EMAIL_ACCOUNTS_JSON=[{"name":"Work","imap_host":"imap.example.com","imap_port":993,"smtp_host":"smtp.example.com","smtp_port":465,"user":"you@example.com","pass":"app-password"}]
+```
+
+- `name` is what you and the model call the mailbox ("Work", "Personal"). `user` / `pass` are the mailbox login - use an app password from your provider, never your main account password.
+- `imap_port` defaults to 993 and `smtp_port` to 465; both use SSL. If `smtp_host` is omitted it falls back to `imap_host`.
+- Leave the variable unset to turn email off. Bad entries are skipped with a log warning; if none are valid, JARVIS says email is not set up yet.
+- Only Python's built-in `imaplib` and `smtplib` over SSL are used. Every IMAP/SMTP call runs on a worker thread, so a slow mail server can never block a live phone call.
+
+### Background watcher
+
+Every 5 minutes the watcher checks each configured mailbox and triages new mail with Groq (`GROQ_CHAT_MODEL`, default `openai/gpt-oss-20b`):
+
+- Only **unread** (`UNSEEN`) messages from the last 24 hours are considered, newest first, fetched read-only with `BODY.PEEK[]` so checking mail never marks it read in your mail app. Up to 25 messages per mailbox are inspected and each body is trimmed to about 400 characters of plain text.
+- Groq decides whether each email is `important` and writes a one-sentence spoken summary. Promotions, newsletters and automated noise are marked not important.
+- Every triaged Message-ID is written to the `seen_emails` table in `data/memory.db` (first write wins), so each email is triaged and announced at most once, even across restarts. Mail without a Message-ID header gets a stable synthetic one.
+- When an important email arrives, no call is active, SIP is registered and at least 10 minutes have passed since the last announcement call, Groq writes a casual one-sentence opener naming the mailbox, sender and gist, and JARVIS rings `TARGET_SIP_URI`. If Groq fails: "Hey Ghilmaan, quick heads-up from your Work mailbox: Ali asked if you are free for dinner tonight."
+- One call is placed per tick; if several important emails arrive together, the rest wait out the 10-minute cooldown.
+
+### What the announcement call knows
+
+The call's conversation history starts with a system note (followed by the opener as an assistant turn):
+
+> You placed this outbound call because an important email just arrived in Ghilmaan's Work mailbox. It is from Ali Khan <ali@example.com>, subject 'Dinner tonight?', message ID <abc123@example.com>. Summary: Ali asked if you are free for dinner tonight. You already opened the call by saying: '<opener>'. If Ghilmaan asks who sent it, tell him the sender and the summary; if he asks you to reply, compose the email with send_email from the Work mailbox and pass in_reply_to as the message ID <abc123@example.com>.
+
+Like the reminder note, it stays pinned when old turns are trimmed (and takes precedence over a reminder note), so "who sent it?" and "reply to that and tell him eight works" are handled from the call itself.
+
+### Checking and sending during a call
+
+- `check_emails(mailbox_name?)` answers "any important emails?" or "check my work mail": it looks at unread mail from the last 24 hours in one mailbox or all of them, reuses the stored triage for anything already seen, and reports only the important messages with sender and gist. A mailbox that cannot be reached is reported plainly.
+- `send_email(mailbox_name, to_address, subject, body, in_reply_to?)` sends a new email or a reply from a configured mailbox. **Confirmation comes first:** the system prompt makes JARVIS repeat back the sender mailbox, recipient address, subject and a one-sentence summary and wait for you to agree before calling the tool. When replying to an announced email, the same mailbox and the email's Message-ID are passed as `in_reply_to` (the `In-Reply-To` / `References` headers are set). Invalid recipients, an empty body and SMTP failures are spoken as short plain errors without leaking server details; a malformed reply id falls back to sending a plain new email.
+
+| Variable | Default | Notes |
+| --- | --- | --- |
+| `EMAIL_ACCOUNTS_JSON` | unset | JSON list of mailboxes (`name`, `imap_host`, `imap_port`, `smtp_host`, `smtp_port`, `user`, `pass`). Optional; unset disables email tools and calls |
+
+Email triage and the email opener use `GROQ_API_KEY`; announcement calls ring the same `TARGET_SIP_URI` as reminders.
+
+---
+
 ## Configuration reference
 
 | Variable | Default | Notes |
@@ -227,7 +275,7 @@ Reminder calls rely on the same SIP account and API keys as everything else; set
 | `SIP_DOMAIN` | `sip.linphone.org` | Required |
 | `SIP_USERNAME` / `SIP_PASSWORD` | - | Required; JARVIS account |
 | `USER_SIP_URI` | - | Required; who `POST /call` rings. Shorthand `name` becomes `sip:name@sip.linphone.org` |
-| `TARGET_SIP_URI` | `sip:ghilman@sip.linphone.org` | Optional; who proactive reminder calls ring. Shorthand `name` becomes `sip:name@sip.linphone.org` |
+| `TARGET_SIP_URI` | `sip:ghilman@sip.linphone.org` | Optional; who proactive reminder and email announcement calls ring. Shorthand `name` becomes `sip:name@sip.linphone.org` |
 | `SIP_TRANSPORT` | `tls` | `tls` (5061), `tcp` or `udp` (5060) |
 | `SIP_PORT` / `SIP_REGISTRAR_URI` | 0 / auto | Only override if your provider is different |
 | `SIP_TLS_VERIFY` | `true` | Keep on unless debugging |
@@ -244,6 +292,7 @@ Reminder calls rely on the same SIP account and API keys as everything else; set
 | `PC_BRIDGE_URL` / `PC_BRIDGE_KEY` | unset | Optional laptop bridge |
 | `GOOGLE_CALENDAR_CREDENTIALS_JSON` | unset | Service-account key JSON (one line) or path to the key file; optional |
 | `GOOGLE_CALENDAR_ID` | unset | Calendar to read and add events to (share it with the service account email); optional |
+| `EMAIL_ACCOUNTS_JSON` | unset | JSON list of IMAP/SMTP mailboxes (`name`, `imap_host`, `imap_port`, `smtp_host`, `smtp_port`, `user`, `pass`); optional, unset disables email |
 | `GREETING` | `JARVIS here, sir. How may I help?` | First line on inbound calls |
 | `ACK_ENABLED` | `false` | Set `true` to play the pre-cached "Yes, sir." / "One moment, sir." while thinking |
 | `ACK_DELAY_MS` / `FILLER_DELAY_MS` | `250` / `1100` | When the cached phrases start |
@@ -288,6 +337,7 @@ docker compose down && docker volume rm sip-agent_jarvis-data && docker compose 
 | `Only 0 of 3 startup phrases are cached` warning | Fish Audio key/quota problem; calls still work, but without the instant greeting and "Yes, sir." / "One moment, sir." fillers |
 | Calls drop after ~30 minutes | `MAX_CALL_MINUTES` limit (by design) |
 | A reminder call did not arrive | Reminders are only dialled while SIP is registered and no other call is active (it stays pending and retries every 30 s). Check the logs for "reminder" warnings and confirm `TARGET_SIP_URI` |
+| An email announcement call did not arrive, or `check_emails` says email is not set up | Confirm `EMAIL_ACCOUNTS_JSON` is valid JSON with complete mailbox entries (the startup log lists the active mailboxes, and bad entries are skipped with a warning). Calls are only placed while SIP is registered, no other call is active and 10 minutes have passed since the last announcement; only unread mail from the last 24 hours is triaged. Check the logs for "Email watcher" / "Email check failed" lines |
 | Inbound call from Linphone does not arrive | Registration is over TLS with connection reuse, so it normally works behind NAT; if your server's network blocks it, place the call from JARVIS side via `POST /call` or set `SIP_TRANSPORT=tcp` |
 
 ## Development and self-checks
@@ -315,14 +365,15 @@ The loopback harness starts a second PJSIP endpoint in the same container acting
 ```text
 sip-agent/
   app/
-    main.py        entry point: phrase cache -> SIP client -> reminder scheduler -> HTTP server -> graceful shutdown
+    main.py        entry point: phrase cache -> SIP client -> reminder scheduler -> email watcher -> HTTP server -> graceful shutdown
     config.py      .env parsing and validation
     sip_client.py  pjsua2 wrapper (the only module that imports pjsua2)
     agent.py       CallSession: greeting, VAD listen, reply, barge-in, hang-up rules
-    brain.py       Groq Whisper + chat + the tool-calling loop (weather, laptop, local tools, reminder opener)
-    tools.py       OpenAI tool schemas + executors: get_current_time, web_search, remember_fact, forget_fact, calendar, reminders
-    memory.py      SQLite long-term memory at data/memory.db (facts + reminders)
+    brain.py       Groq Whisper + chat + the tool-calling loop (weather, laptop, local tools, reminder and email openers)
+    tools.py       OpenAI tool schemas + executors: get_current_time, web_search, remember_fact, forget_fact, calendar, reminders, email
+    memory.py      SQLite long-term memory at data/memory.db (facts, reminders, seen_emails)
     reminders.py   background 30 s check that places outbound reminder calls with an LLM-written opener
+    email_watcher.py  IMAP unread-mail check, Groq triage, SMTP sending and the 5 min email announcement watcher
     calendar_tool.py  Google Calendar via service account: list_calendar_events, create_calendar_event (Asia/Karachi)
     tts.py         Fish Audio client and on-disk phrase cache
     audio.py       16 kHz frame buffer bridging the SIP audio port and the call session

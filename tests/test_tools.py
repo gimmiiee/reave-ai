@@ -45,6 +45,8 @@ def test_tool_schemas_are_openai_compatible():
         "set_reminder",
         "list_reminders",
         "cancel_reminder",
+        "check_emails",
+        "send_email",
     ]
     assert set(tools.TOOL_EXECUTORS) == set(names)
     for schema in tools.TOOL_SCHEMAS:
@@ -64,10 +66,17 @@ def test_tool_schemas_are_openai_compatible():
         "set_reminder": ["message", "trigger_at_iso"],
         "list_reminders": [],
         "cancel_reminder": ["reminder_id"],
+        "check_emails": [],
+        "send_email": ["mailbox_name", "to_address", "subject", "body"],
     }
     set_reminder_schema = next(s for s in tools.TOOL_SCHEMAS if s["function"]["name"] == "set_reminder")
     assert "get_current_time" in set_reminder_schema["function"]["description"]
     assert "in 5 minutes" in set_reminder_schema["function"]["description"]
+    send_schema = next(s for s in tools.TOOL_SCHEMAS if s["function"]["name"] == "send_email")
+    assert "confirm" in send_schema["function"]["description"].lower()
+    assert send_schema["function"]["parameters"]["properties"]["in_reply_to"]["type"] == "string"
+    check_schema = next(s for s in tools.TOOL_SCHEMAS if s["function"]["name"] == "check_emails")
+    assert check_schema["function"]["parameters"]["properties"]["mailbox_name"]["type"] == "string"
 
 
 # --------------------------------------------------------------------------- web_search
@@ -451,3 +460,107 @@ async def test_run_tool_only_forwards_expected_arguments(tmp_path, monkeypatch, 
     assert "Search failed: no search query" in await tools.run_tool("web_search", {"query": None})
     clock = await tools.run_tool("get_current_time", {"now": "1999-01-01T00:00:00+00:00"})
     assert clock != "Friday, 1 January 1999, 5:00 AM PKT"  # a model-supplied "now" is ignored
+
+
+# --------------------------------------------------------------------------- email tools
+def test_email_tool_executors_wrap_email_watcher_and_never_raise(monkeypatch):
+    from app import email_watcher
+
+    checked: list = []
+    sent: list = []
+
+    def fake_check(mailbox_name=None):
+        checked.append(mailbox_name)
+        return "1 important unread email in the Work mailbox: 1. From Ali: dinner."
+
+    def fake_send(mailbox_name, to_address, subject, body, in_reply_to=None):
+        sent.append((mailbox_name, to_address, subject, body, in_reply_to))
+        return "Sent the email to ali@example.com from the Work mailbox: Hi."
+
+    monkeypatch.setattr(email_watcher, "check_emails_text", fake_check)
+    monkeypatch.setattr(email_watcher, "send_email_text", fake_send)
+    assert tools.check_emails() == "1 important unread email in the Work mailbox: 1. From Ali: dinner."
+    assert tools.check_emails("Work") == "1 important unread email in the Work mailbox: 1. From Ali: dinner."
+    assert checked == [None, "Work"]
+    assert tools.send_email("Work", "ali@example.com", "Hi", "Body") == (
+        "Sent the email to ali@example.com from the Work mailbox: Hi."
+    )
+    assert tools.send_email("Work", "ali@example.com", "Re: Hi", "Body", "<m1@example.com>") == (
+        "Sent the email to ali@example.com from the Work mailbox: Hi."
+    )
+    assert sent == [
+        ("Work", "ali@example.com", "Hi", "Body", None),
+        ("Work", "ali@example.com", "Re: Hi", "Body", "<m1@example.com>"),
+    ]
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("mail server exploded")
+
+    monkeypatch.setattr(email_watcher, "check_emails_text", boom)
+    monkeypatch.setattr(email_watcher, "send_email_text", boom)
+    assert tools.check_emails("Work") == "Could not check your email right now, sir."
+    assert tools.send_email("Work", "ali@example.com", "Hi", "Body") == "Could not send that email right now, sir."
+
+
+async def test_run_tool_dispatches_email_tools_and_coerces_arguments(monkeypatch):
+    checked: list = []
+    sent: list = []
+
+    def fake_check(mailbox_name=None):
+        checked.append(mailbox_name)
+        return "No important unread emails in your mailboxes in the last 24 hours, sir."
+
+    def fake_send(mailbox_name, to_address, subject, body, in_reply_to=None):
+        sent.append((mailbox_name, to_address, subject, body, in_reply_to))
+        return "Sent the email to ali@example.com from the Work mailbox: Hi."
+
+    monkeypatch.setattr(tools, "check_emails", fake_check)
+    monkeypatch.setattr(tools, "send_email", fake_send)
+    assert set(tools.TOOL_EXECUTORS) == {s["function"]["name"] for s in tools.TOOL_SCHEMAS}
+    assert await tools.run_tool("check_emails", {}) == (
+        "No important unread emails in your mailboxes in the last 24 hours, sir."
+    )
+    assert await tools.run_tool("check_emails", {"mailbox_name": "Work"}) == (
+        "No important unread emails in your mailboxes in the last 24 hours, sir."
+    )
+    assert await tools.run_tool("check_emails", {"mailbox_name": ""}) == (
+        "No important unread emails in your mailboxes in the last 24 hours, sir."
+    )
+    assert checked == [None, "Work", None]
+
+    assert await tools.run_tool(
+        "send_email",
+        {
+            "mailbox_name": "Work",
+            "to_address": "ali@example.com",
+            "subject": "Re: Dinner",
+            "body": "Eight works.",
+            "in_reply_to": "<m1@example.com>",
+            "db_path": "/evil",  # model-supplied extras are dropped
+        },
+    ) == "Sent the email to ali@example.com from the Work mailbox: Hi."
+    assert await tools.run_tool(
+        "send_email", {"mailbox_name": "Work", "to_address": "ali@example.com", "subject": "Hi", "body": "Body"}
+    ) == "Sent the email to ali@example.com from the Work mailbox: Hi."
+    assert await tools.run_tool(
+        "send_email",
+        {"mailbox_name": "Work", "to_address": "ali@example.com", "subject": "Hi", "body": "Body", "in_reply_to": ""},
+    ) == "Sent the email to ali@example.com from the Work mailbox: Hi."
+    # Missing or null fields become plain empty strings instead of "None".
+    assert await tools.run_tool("send_email", {"mailbox_name": None, "to_address": 123}) == (
+        "Sent the email to ali@example.com from the Work mailbox: Hi."
+    )
+    assert sent == [
+        ("Work", "ali@example.com", "Re: Dinner", "Eight works.", "<m1@example.com>"),
+        ("Work", "ali@example.com", "Hi", "Body", None),
+        ("Work", "ali@example.com", "Hi", "Body", None),
+        ("", "123", "", "", None),
+    ]
+
+    def explode(*args, **kwargs):
+        raise RuntimeError("kaboom")
+
+    monkeypatch.setattr(tools, "send_email", explode)
+    assert await tools.run_tool(
+        "send_email", {"mailbox_name": "Work", "to_address": "ali@example.com", "subject": "Hi", "body": "Body"}
+    ) == "The send_email tool failed."

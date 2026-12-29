@@ -65,7 +65,14 @@ class _Call(pj.Call):
     """One INVITE session (inbound or outbound) plus its audio port and conversation session."""
 
     def __init__(
-        self, client: "SipClient", account: "_Account", call_id: int, direction: str, message: str = "", reminder: str = ""
+        self,
+        client: "SipClient",
+        account: "_Account",
+        call_id: int,
+        direction: str,
+        message: str = "",
+        reminder: str = "",
+        email_context: dict | None = None,
     ) -> None:
         super().__init__(account, call_id)
         self._client = client
@@ -73,6 +80,8 @@ class _Call(pj.Call):
         self.direction = direction
         self.message = message
         self.reminder = reminder  # original reminder text when this is a proactive reminder call
+        # Triaged email record when this is an email-announcement call; None otherwise.
+        self.email_context = dict(email_context) if isinstance(email_context, dict) else None
         self.bridge = AudioBridge()
         self.port: _BridgePort | None = None
         self.session: Any = None
@@ -242,11 +251,14 @@ class SipClient:
     def wait_registered(self, timeout: float = 0.0) -> bool:
         return self._registered.wait(timeout) if timeout > 0 else self.registered
 
-    def place_call(self, uri: str, message: str = "", *, reminder: str = "") -> None:
+    def place_call(
+        self, uri: str, message: str = "", *, reminder: str = "", email_context: dict | None = None
+    ) -> None:
         """Ask for an outbound call. Raises SipError when the agent cannot call right now.
 
         `message` is spoken as soon as the call connects. `reminder` is the original reminder text
-        for a proactive reminder call, so the conversation can be told exactly why it called.
+        for a proactive reminder call, and `email_context` is the triaged email record for an
+        email-announcement call, so the conversation can be told exactly why it called.
         """
         if self._closing or self._thread is None or not self._thread.is_alive():
             raise SipError("The SIP client is not running.")
@@ -258,7 +270,7 @@ class SipClient:
                 raise SipError("Another call is already in progress.")
             self._reserved = True
         logger.info("Outbound call requested to %s", uri)
-        self._commands.put(lambda: self._start_outbound(uri, message, reminder))
+        self._commands.put(lambda: self._start_outbound(uri, message, reminder, email_context))
 
     def hangup(self) -> None:
         """Hang up the active call, if any."""
@@ -432,14 +444,19 @@ class SipClient:
                 self._calls.append(declined)
             self._schedule_media_release(declined)
 
-    def _start_outbound(self, uri: str, message: str, reminder: str = "") -> None:
+    def _start_outbound(
+        self, uri: str, message: str, reminder: str = "", email_context: dict | None = None
+    ) -> None:
         with self._lock:
             self._reserved = False
             current = self._current
             if self._closing or self._acc is None or (current is not None and not current.ended):
                 logger.warning("Ignoring outbound call request: agent is busy or shutting down")
                 return
-        call = _Call(self, self._acc, pj.PJSUA_INVALID_ID, "outbound", message=message, reminder=reminder)
+        call = _Call(
+            self, self._acc, pj.PJSUA_INVALID_ID, "outbound", message=message, reminder=reminder,
+            email_context=email_context,
+        )
         with self._lock:
             self._calls.append(call)
             self._current = call
@@ -519,6 +536,7 @@ class SipClient:
                     direction=call.direction,
                     initial_message=call.message,
                     reminder_message=call.reminder,
+                    email_context=call.email_context,
                     on_hangup=self._hangup_callback(call),
                 )
             except Exception:

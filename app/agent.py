@@ -48,6 +48,36 @@ def outbound_reminder_context(reminder_message: str, opener_text: str) -> str:
     )
 
 
+def outbound_email_context(email_record: dict, opener_text: str) -> str:
+    """The note an outbound email-announcement call starts its history with.
+
+    It pins the mailbox, sender, subject, Message-ID and summary so "who sent it?" and "reply to
+    that" are answered from the call itself: the reply can go straight to send_email with the
+    same mailbox and in_reply_to set to the Message-ID.
+    """
+    record = email_record if isinstance(email_record, dict) else {}
+
+    def clean(value: object, limit: int) -> str:
+        text = " ".join(str(value or "").split())
+        return text if len(text) <= limit else text[: limit - 3].rstrip() + "..."
+
+    mailbox = clean(record.get("mailbox"), 60) or "inbox"
+    sender = clean(record.get("sender"), 120) or "unknown sender"
+    subject = clean(record.get("subject"), 140) or "(no subject)"
+    summary = clean(record.get("summary"), 240).rstrip(" .")
+    message_id = clean(record.get("message_id"), 250) or "unknown"
+    opener = " ".join(str(opener_text or "").split())
+    summary_line = f"Summary: {summary}. " if summary else ""
+    return (
+        f"You placed this outbound call because an important email just arrived in Ghilmaan's {mailbox} mailbox. "
+        f"It is from {sender}, subject '{subject}', message ID {message_id}. "
+        f"{summary_line}"
+        f"You already opened the call by saying: '{opener}'. "
+        "If Ghilmaan asks who sent it, tell him the sender and the summary; if he asks you to reply, compose the "
+        f"email with send_email from the {mailbox} mailbox and pass in_reply_to as the message ID {message_id}."
+    )
+
+
 def outbound_call_context(opener_text: str) -> str:
     """The note any other outbound call (POST /call and similar) starts its history with."""
     opener = " ".join(str(opener_text or "").split())
@@ -78,6 +108,7 @@ class CallSession:
         direction: str = "inbound",
         initial_message: str = "",
         reminder_message: str = "",
+        email_context: dict | None = None,
         on_hangup: Callable[[], Awaitable[None] | None] | None = None,
         frame_interval: float = 0.02,
         clock: Callable[[], float] | None = None,
@@ -91,6 +122,8 @@ class CallSession:
         self.initial_message = (initial_message or "").strip()
         # Original reminder text for proactive reminder calls; empty for every other call.
         self.reminder_message = " ".join(str(reminder_message or "").split())
+        # Triaged email record for email-announcement calls (mailbox, sender, subject, summary, message_id).
+        self.email_context = dict(email_context) if isinstance(email_context, dict) else None
         self._on_hangup = on_hangup
         self._frame_interval = frame_interval
         self._clock = clock or time.monotonic
@@ -258,16 +291,18 @@ class CallSession:
     def _inject_outbound_context(self, greeting: str) -> None:
         """Seed an outbound call's history with why it was placed and the opening line already spoken.
 
-        A reminder call gets a system note naming the exact reminder message (and the opener that was
-        actually spoken); any other outbound call gets a generic note about the opener. The opener is
-        also kept as an assistant turn, so replies like "snooze it 10 minutes" or "why did you call?"
-        have full context from the very first thing the caller says.
+        An email-announcement call gets a system note with the mailbox, sender, subject, Message-ID
+        and summary; a reminder call gets a note naming the exact reminder message; any other
+        outbound call gets a generic note about the opener. The opener is also kept as an assistant
+        turn, so replies like "who sent it?", "reply to that" or "snooze it 10 minutes" have full
+        context from the very first thing the caller says.
         """
-        note = (
-            outbound_reminder_context(self.reminder_message, greeting)
-            if self.reminder_message
-            else outbound_call_context(greeting)
-        )
+        if self.email_context is not None:
+            note = outbound_email_context(self.email_context, greeting)
+        elif self.reminder_message:
+            note = outbound_reminder_context(self.reminder_message, greeting)
+        else:
+            note = outbound_call_context(greeting)
         self.history.append({"role": "system", "content": note})
         self.history.append({"role": "assistant", "content": greeting})
 

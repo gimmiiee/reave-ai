@@ -14,6 +14,7 @@ from . import __version__, memory
 from .agent import CallSession
 from .brain import JarvisBrain
 from .config import ConfigError, Settings, load_settings
+from .email_watcher import EmailWatcher, parse_email_accounts
 from .reminders import ReminderScheduler
 from .server import create_app
 from .sip_client import SipClient
@@ -84,7 +85,13 @@ async def run(settings: Settings) -> None:
         )
 
     def session_factory(
-        *, bridge, direction: str, initial_message: str, reminder_message: str = "", on_hangup
+        *,
+        bridge,
+        direction: str,
+        initial_message: str,
+        reminder_message: str = "",
+        email_context: dict | None = None,
+        on_hangup,
     ) -> CallSession:
         return CallSession(
             settings=settings,
@@ -95,6 +102,7 @@ async def run(settings: Settings) -> None:
             direction=direction,
             initial_message=initial_message,
             reminder_message=reminder_message,
+            email_context=email_context,
             on_hangup=on_hangup,
         )
 
@@ -116,14 +124,28 @@ async def run(settings: Settings) -> None:
     sip.start()
     reminders = ReminderScheduler(settings=settings, sip=sip, brain=brain)
     reminders.start()
+    email_accounts = parse_email_accounts()
+    email_watcher = EmailWatcher(settings=settings, sip=sip, brain=brain, accounts=email_accounts)
+    email_watcher.start()
+    if email_accounts:
+        logger.info(
+            "Email monitoring active for %d mailbox(es): %s (checking every %g s)",
+            len(email_accounts), ", ".join(account.name for account in email_accounts), email_watcher.interval,
+        )
+    else:
+        logger.info("Email monitoring is off: set EMAIL_ACCOUNTS_JSON to enable it")
     logger.info(
-        "HTTP trigger listening on http://%s:%s (reminder calls will ring %s)",
+        "HTTP trigger listening on http://%s:%s (reminder and email calls will ring %s)",
         settings.http_host, settings.http_port, settings.target_sip_uri,
     )
     try:
         await server.serve()
     finally:
         logger.info("Shutting down...")
+        try:
+            await email_watcher.stop()
+        except Exception:
+            logger.exception("Error while stopping the email watcher")
         try:
             await reminders.stop()
         except Exception:

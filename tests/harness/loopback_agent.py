@@ -113,11 +113,11 @@ async def run_scenario(mode: str) -> bool:
     tts, brain, phrases = FakeTTS(), FakeBrain(), FakePhrases()
     box: dict = {}
 
-    def session_factory(*, bridge, direction, initial_message, reminder_message="", on_hangup):
+    def session_factory(*, bridge, direction, initial_message, reminder_message="", email_context=None, on_hangup):
         session = CallSession(
             settings=settings, brain=brain, tts=tts, phrases=phrases, bridge=bridge,
             direction=direction, initial_message=initial_message, reminder_message=reminder_message,
-            on_hangup=on_hangup,
+            email_context=email_context, on_hangup=on_hangup,
         )
         box["session"] = session
         return session

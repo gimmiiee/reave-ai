@@ -4,9 +4,10 @@ The database lives at `data/memory.db` by default (relative to the working direc
 `DATA_DIR` when set). Override the exact file with the `MEMORY_DB_PATH` environment variable or
 by passing `db_path=` to any helper. Everything here is plain stdlib sqlite3 and thread-safe.
 
-Two tables share the file:
-    memories   durable facts about the caller
-    reminders  pending/completed reminder messages with a trigger time in Pakistan time (PKT)
+Three tables share the file:
+    memories     durable facts about the caller
+    reminders    pending/completed reminder messages with a trigger time in Pakistan time (PKT)
+    seen_emails  every email Message-ID already triaged/announced, so mail is handled exactly once
 """
 
 from __future__ import annotations
@@ -45,6 +46,19 @@ CREATE TABLE IF NOT EXISTS reminders (
 )
 """
 
+SEEN_EMAILS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS seen_emails (
+    message_id TEXT PRIMARY KEY,
+    mailbox TEXT NOT NULL,
+    sender TEXT NOT NULL DEFAULT '',
+    subject TEXT NOT NULL DEFAULT '',
+    email_date TEXT NOT NULL DEFAULT '',
+    important INTEGER NOT NULL DEFAULT 0,
+    summary TEXT NOT NULL DEFAULT '',
+    processed_at TEXT NOT NULL
+)
+"""
+
 # SQLite allows one writer at a time; serialise our short writes across worker threads.
 _write_lock = threading.Lock()
 
@@ -69,6 +83,7 @@ def _connect(path: Path) -> sqlite3.Connection:
     conn.row_factory = sqlite3.Row
     conn.execute(SCHEMA)
     conn.execute(REMINDERS_SCHEMA)
+    conn.execute(SEEN_EMAILS_SCHEMA)
     return conn
 
 
@@ -305,3 +320,98 @@ def _as_id(value: object) -> int | None:
         return None
     number = int(text)
     return number if number > 0 else None
+
+
+# --------------------------------------------------------------------------- email tracking
+MAX_EMAIL_ID_CHARS = 250
+MAX_EMAIL_FIELD_CHARS = 200
+MAX_EMAIL_SUMMARY_CHARS = 400
+
+
+def _clean_email_id(message_id: object) -> str:
+    text = " ".join(str(message_id or "").split())
+    return text[:MAX_EMAIL_ID_CHARS]
+
+
+def _clean_email_field(value: object, limit: int = MAX_EMAIL_FIELD_CHARS) -> str:
+    text = " ".join(str(value or "").split())
+    if len(text) > limit:
+        text = text[: limit - 3].rstrip() + "..."
+    return text
+
+
+def get_seen_email(
+    message_id: object, *, db_path: str | os.PathLike[str] | None = None
+) -> dict | None:
+    """Return the stored triage row for a Message-ID, or None if it has never been processed."""
+    key = _clean_email_id(message_id)
+    if not key:
+        return None
+    with closing(_connect(_resolve(db_path))) as conn:
+        row = conn.execute(
+            "SELECT message_id, mailbox, sender, subject, email_date, important, summary, processed_at "
+            "FROM seen_emails WHERE message_id = ?",
+            (key,),
+        ).fetchone()
+    if row is None:
+        return None
+    return _seen_email_row(row)
+
+
+def is_email_seen(message_id: object, *, db_path: str | os.PathLike[str] | None = None) -> bool:
+    """True when this Message-ID is already in seen_emails."""
+    return get_seen_email(message_id, db_path=db_path) is not None
+
+
+def mark_email_seen(
+    message_id: object,
+    *,
+    mailbox: str = "",
+    sender: str = "",
+    subject: str = "",
+    email_date: str = "",
+    important: bool = False,
+    summary: str = "",
+    db_path: str | os.PathLike[str] | None = None,
+) -> bool:
+    """Record a processed Message-ID with its triage result. Returns True only for a new row.
+
+    Recording is first-write-wins: a Message-ID that is already stored is left untouched (and
+    False is returned), so overlapping watcher ticks or a call-time check_emails can never
+    re-triage or announce the same email twice.
+    """
+    key = _clean_email_id(message_id)
+    if not key:
+        return False
+    processed_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    with _write_lock, closing(_connect(_resolve(db_path))) as conn:
+        cursor = conn.execute(
+            "INSERT OR IGNORE INTO seen_emails "
+            "(message_id, mailbox, sender, subject, email_date, important, summary, processed_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                key,
+                _clean_email_field(mailbox),
+                _clean_email_field(sender),
+                _clean_email_field(subject),
+                _clean_email_field(email_date),
+                1 if important else 0,
+                _clean_email_field(summary, MAX_EMAIL_SUMMARY_CHARS),
+                processed_at,
+            ),
+        )
+        conn.commit()
+        return int(cursor.rowcount or 0) > 0
+
+
+def _seen_email_row(row: sqlite3.Row) -> dict:
+    return {
+        "message_id": row["message_id"],
+        "mailbox": row["mailbox"],
+        "sender": row["sender"],
+        "subject": row["subject"],
+        "date": row["email_date"],
+        "important": bool(row["important"]),
+        "summary": row["summary"],
+        "processed_at": row["processed_at"],
+    }

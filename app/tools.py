@@ -11,7 +11,7 @@ import logging
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
-from . import calendar_tool, memory
+from . import calendar_tool, email_watcher, memory
 
 logger = logging.getLogger("jarvis.tools")
 
@@ -247,6 +247,34 @@ def cancel_reminder(reminder_id: int) -> str:
     return f"Cancelled reminder number {rid}, sir."
 
 
+# --------------------------------------------------------------------------- email
+def check_emails(mailbox_name: str | None = None) -> str:
+    """Check unread email from the last 24 h (all mailboxes, or one) and triage it with Groq.
+
+    Returns a short plain-text status the model can turn into a spoken answer; never raises.
+    """
+    try:
+        return email_watcher.check_emails_text(mailbox_name)
+    except Exception as exc:
+        logger.warning("Could not check email (%s): %s", exc.__class__.__name__, exc)
+        return "Could not check your email right now, sir."
+
+
+def send_email(
+    mailbox_name: str,
+    to_address: str,
+    subject: str,
+    body: str,
+    in_reply_to: str | None = None,
+) -> str:
+    """Send a new email or reply from a configured mailbox over SMTP_SSL. Never raises."""
+    try:
+        return email_watcher.send_email_text(mailbox_name, to_address, subject, body, in_reply_to)
+    except Exception as exc:
+        logger.warning("Could not send email (%s): %s", exc.__class__.__name__, exc)
+        return "Could not send that email right now, sir."
+
+
 # --------------------------------------------------------------------------- schemas
 TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
@@ -413,6 +441,58 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "check_emails",
+            "description": "Check the caller's configured mailboxes for unread emails from the last 24 hours and triage them. Returns only the important messages with the sender and a one-sentence gist, ignoring promotions, newsletters and automated noise. Leave mailbox_name empty to check every mailbox, or pass one mailbox name when the caller names it.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "mailbox_name": {
+                        "type": "string",
+                        "description": "Name of one configured mailbox to check, for example 'Work'. Leave empty to check all mailboxes.",
+                    },
+                },
+                "required": [],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "send_email",
+            "description": "Send a new email or a reply from one of the caller's configured mailboxes over SMTP. ONLY call this after verbally confirming the sender mailbox, recipient address, subject and a short summary of the message with the caller and getting their agreement. For a reply to an email JARVIS announced, pass that email's Message-ID as in_reply_to.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "mailbox_name": {
+                        "type": "string",
+                        "description": "Name of the configured mailbox to send from, for example 'Work'.",
+                    },
+                    "to_address": {
+                        "type": "string",
+                        "description": "Recipient email address, for example 'ali@example.com'.",
+                    },
+                    "subject": {
+                        "type": "string",
+                        "description": "Subject line of the email.",
+                    },
+                    "body": {
+                        "type": "string",
+                        "description": "Plain-text body of the email.",
+                    },
+                    "in_reply_to": {
+                        "type": "string",
+                        "description": "Message-ID of the email being replied to. Omit or leave empty for a new email.",
+                    },
+                },
+                "required": ["mailbox_name", "to_address", "subject", "body"],
+                "additionalProperties": False,
+            },
+        },
+    },
 ]
 
 TOOL_EXECUTORS: dict[str, Callable[..., str]] = {
@@ -425,6 +505,8 @@ TOOL_EXECUTORS: dict[str, Callable[..., str]] = {
     "set_reminder": set_reminder,
     "list_reminders": list_reminders,
     "cancel_reminder": cancel_reminder,
+    "check_emails": check_emails,
+    "send_email": send_email,
 }
 
 
@@ -461,6 +543,18 @@ async def run_tool(name: str, arguments: dict | None = None) -> str:
             return await asyncio.to_thread(list_reminders)
         if name == "cancel_reminder":
             return await asyncio.to_thread(cancel_reminder, args.get("reminder_id"))
+        if name == "check_emails":
+            mailbox_name = args.get("mailbox_name")
+            return await asyncio.to_thread(check_emails, str(mailbox_name) if mailbox_name else None)
+        if name == "send_email":
+            return await asyncio.to_thread(
+                send_email,
+                str(args.get("mailbox_name") or ""),
+                str(args.get("to_address") or ""),
+                str(args.get("subject") or ""),
+                str(args.get("body") or ""),
+                str(args.get("in_reply_to") or "") or None,
+            )
     except Exception as exc:  # pragma: no cover - executors already catch; belt and braces
         logger.warning("Tool %s failed (%s): %s", name, exc.__class__.__name__, exc)
         return f"The {name} tool failed."

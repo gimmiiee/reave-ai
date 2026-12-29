@@ -339,3 +339,115 @@ def test_reminders_persist_across_connections_and_use_env_path(tmp_path, monkeyp
     monkeypatch.setenv("MEMORY_DB_PATH", str(tmp_path / "env.db"))
     memory.save_reminder("Env reminder", "2026-12-29T22:00")
     assert [row["message"] for row in memory.list_pending_reminders()] == ["Env reminder"]
+
+
+# --------------------------------------------------------------------------- seen_emails
+def test_seen_emails_table_is_created_with_the_expected_columns(tmp_path):
+    path = db(tmp_path)
+    memory.mark_email_seen("<abc@example.com>", db_path=path)
+    with sqlite3.connect(path) as conn:
+        columns = [(row[1], row[2], row[5]) for row in conn.execute("PRAGMA table_info(seen_emails)")]
+    assert columns == [
+        ("message_id", "TEXT", 1),
+        ("mailbox", "TEXT", 0),
+        ("sender", "TEXT", 0),
+        ("subject", "TEXT", 0),
+        ("email_date", "TEXT", 0),
+        ("important", "INTEGER", 0),
+        ("summary", "TEXT", 0),
+        ("processed_at", "TEXT", 0),
+    ]
+
+
+def test_mark_email_seen_is_first_write_wins_and_round_trips(tmp_path):
+    path = db(tmp_path)
+    assert memory.is_email_seen("<abc@example.com>", db_path=path) is False
+    assert memory.get_seen_email("<abc@example.com>", db_path=path) is None
+
+    created = memory.mark_email_seen(
+        "  <abc@example.com>  ",
+        mailbox="Work",
+        sender="Ali Khan <ali@example.com>",
+        subject="Dinner tonight?",
+        email_date="Tue, 29 Dec 2026 18:00:00 +0500",
+        important=True,
+        summary="Ali asked if you are free for dinner tonight.",
+        db_path=path,
+    )
+    assert created is True
+    assert memory.is_email_seen("<abc@example.com>", db_path=path) is True
+    row = memory.get_seen_email("<abc@example.com>", db_path=path)
+    assert row["message_id"] == "<abc@example.com>"
+    assert row["mailbox"] == "Work"
+    assert row["sender"] == "Ali Khan <ali@example.com>"
+    assert row["subject"] == "Dinner tonight?"
+    assert row["date"] == "Tue, 29 Dec 2026 18:00:00 +0500"
+    assert row["important"] is True
+    assert row["summary"] == "Ali asked if you are free for dinner tonight."
+    datetime.fromisoformat(row["processed_at"])  # valid ISO timestamp
+
+    # A second mark with different details never overwrites the first triage result.
+    again = memory.mark_email_seen(
+        "<abc@example.com>", mailbox="Personal", important=False, summary="A promo.", db_path=path
+    )
+    assert again is False
+    unchanged = memory.get_seen_email("<abc@example.com>", db_path=path)
+    assert unchanged["mailbox"] == "Work" and unchanged["important"] is True
+    assert unchanged["summary"] == "Ali asked if you are free for dinner tonight."
+
+
+def test_seen_email_marking_cleans_input_and_caps_long_fields(tmp_path):
+    path = db(tmp_path)
+    assert memory.mark_email_seen("   ", db_path=path) is False
+    assert memory.mark_email_seen(None, db_path=path) is False
+    assert memory.mark_email_seen("", summary="ignored", db_path=path) is False
+    long_summary = "word " * 200
+    assert memory.mark_email_seen(
+        "<  big@example.com >".replace(" ", ""),
+        mailbox="  Work\n Mailbox ",
+        sender="Ali   Khan",
+        subject="x" * 500,
+        important=True,
+        summary=long_summary,
+        db_path=path,
+    ) is True
+    row = memory.get_seen_email("<big@example.com>", db_path=path)
+    assert row["mailbox"] == "Work Mailbox"
+    assert row["sender"] == "Ali Khan"
+    assert len(row["subject"]) == memory.MAX_EMAIL_FIELD_CHARS and row["subject"].endswith("...")
+    assert len(row["summary"]) == memory.MAX_EMAIL_SUMMARY_CHARS and row["summary"].endswith("...")
+    assert row["important"] is True
+    # Long ids are capped and still found consistently on lookup.
+    long_id = "<" + "a" * 400 + "@example.com>"
+    assert memory.mark_email_seen(long_id, db_path=path) is True
+    assert memory.is_email_seen(long_id[: memory.MAX_EMAIL_ID_CHARS], db_path=path) is True
+    with sqlite3.connect(path) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM seen_emails").fetchone()[0] == 2
+
+
+def test_seen_emails_coexist_with_memories_and_reminders_in_one_file(tmp_path):
+    path = db(tmp_path)
+    memory.save_memory("Likes chai.", db_path=path)
+    reminder_id = memory.save_reminder("Call the dentist", "2026-12-30T09:00", db_path=path)
+    assert memory.mark_email_seen(
+        "<shared@example.com>", mailbox="Work", important=False, summary="A newsletter.", db_path=path
+    ) is True
+    assert [row["fact"] for row in memory.list_memories(db_path=path)] == ["Likes chai."]
+    assert [row["id"] for row in memory.list_pending_reminders(db_path=path)] == [reminder_id]
+    assert memory.get_seen_email("<shared@example.com>", db_path=path)["important"] is False
+
+    # The default env path is honoured by the email helpers as well.
+    env_path = tmp_path / "env.db"
+    import os
+
+    old = os.environ.get("MEMORY_DB_PATH")
+    os.environ["MEMORY_DB_PATH"] = str(env_path)
+    try:
+        assert memory.mark_email_seen("<env@example.com>", important=True, summary="Env mail.") is True
+        assert memory.get_seen_email("<env@example.com>")["summary"] == "Env mail."
+    finally:
+        if old is None:
+            os.environ.pop("MEMORY_DB_PATH", None)
+        else:
+            os.environ["MEMORY_DB_PATH"] = old
+    assert env_path.is_file()
