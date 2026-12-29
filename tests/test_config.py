@@ -17,7 +17,7 @@ def test_settings_from_env_defaults():
     assert settings.user_sip_uri == "sip:owner@sip.linphone.org"
     assert settings.fish_voice_id == "88b183bfbdda44a09ad4474712b967f4"
     assert settings.fish_model == "s3-pro-free"
-    assert settings.groq_chat_model == "openai/gpt-oss-120b"
+    assert settings.groq_chat_model == "openai/gpt-oss-20b"
     assert settings.groq_stt_model == "whisper-large-v3-turbo"
     assert settings.http_port == 8080
     assert settings.vad_silence_ms == 750

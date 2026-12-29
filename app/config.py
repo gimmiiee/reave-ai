@@ -81,7 +81,7 @@ class Settings:
 
     # --- Groq (speech-to-text + chat) ---
     groq_api_key: str = field(default="", repr=False)
-    groq_chat_model: str = "openai/gpt-oss-120b"
+    groq_chat_model: str = "openai/gpt-oss-20b"
     groq_stt_model: str = "whisper-large-v3-turbo"
     stt_language: str = "en"
 
@@ -171,7 +171,7 @@ class Settings:
             sip_tls_verify=_bool(env, "SIP_TLS_VERIFY", True),
             sip_registrar_uri=_env(env, "SIP_REGISTRAR_URI"),
             groq_api_key=_env(env, "GROQ_API_KEY"),
-            groq_chat_model=_env(env, "GROQ_CHAT_MODEL", "openai/gpt-oss-120b") or "openai/gpt-oss-120b",
+            groq_chat_model=_env(env, "GROQ_CHAT_MODEL", "openai/gpt-oss-20b") or "openai/gpt-oss-20b",
             groq_stt_model=_env(env, "GROQ_STT_MODEL", "whisper-large-v3-turbo") or "whisper-large-v3-turbo",
             stt_language=_env(env, "STT_LANGUAGE", "en"),
             fish_api_key=_env(env, "FISH_API_KEY"),

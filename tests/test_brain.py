@@ -6,6 +6,7 @@ from datetime import datetime
 import httpx
 import pytest
 
+from app import memory
 from app.brain import (
     GROQ_BASE_URL,
     ISLAMABAD_LAT,
@@ -38,7 +39,7 @@ def make_brain(handler, **kwargs) -> JarvisBrain:
     client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
     options = dict(
         groq_api_key="gsk-test",
-        chat_model="openai/gpt-oss-120b",
+        chat_model="openai/gpt-oss-20b",
         stt_model="whisper-large-v3-turbo",
         stt_language="en",
         client=client,
@@ -137,10 +138,12 @@ async def test_reply_plain_and_payload_shape():
     assert reply == "Good evening, sir. All systems are nominal."
     assert seen["path"] == "/openai/v1/chat/completions"
     payload = seen["payload"]
-    assert payload["model"] == "openai/gpt-oss-120b"
+    assert payload["model"] == "openai/gpt-oss-20b"
     assert payload["temperature"] == 0.55
     assert payload["tool_choice"] == "auto"
-    assert [tool["function"]["name"] for tool in payload["tools"]] == ["get_weather", "pc_command"]
+    assert [tool["function"]["name"] for tool in payload["tools"]] == [
+        "get_weather", "pc_command", "get_current_time", "web_search", "remember_fact", "forget_fact",
+    ]
     roles = [message["role"] for message in payload["messages"]]
     assert roles == ["system", "user", "assistant", "user"]
     assert "Current date and time" in payload["messages"][0]["content"]
@@ -225,7 +228,8 @@ async def test_reply_stops_offering_tools_on_the_final_round():
     brain = make_brain(weather_or_chat)
     reply = await brain.reply([], "weather?")
     assert reply == "Fine weather, sir."
-    assert len(requests) == MAX_TOOL_ROUNDS
+    assert MAX_TOOL_ROUNDS == 3
+    assert len(requests) == MAX_TOOL_ROUNDS + 1  # 3 tool rounds, then one forced plain answer
     assert all("tools" in payload for payload in requests[:-1])
     assert "tools" not in requests[-1]
 
@@ -404,3 +408,117 @@ async def test_unknown_tool_returns_error():
     result = await brain.run_tool("launch_missiles", {})
     assert result["ok"] is False
     assert "Unknown tool" in result["error"]
+
+
+# --------------------------------------------------------------------------- memory + local tools
+async def test_memory_context_is_injected_into_the_system_prompt():
+    seen = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(json.loads(request.content))
+        return chat_response("You prefer tea, sir.")
+
+    brain = make_brain(handler)
+    context = "THINGS YOU REMEMBER ABOUT THE CALLER FROM PREVIOUS CALLS\n- The caller prefers tea over coffee."
+    assert await brain.reply([], "what do you remember?", memory_context=context) == "You prefer tea, sir."
+    system = seen[0]["messages"][0]["content"]
+    assert system.startswith(SYSTEM_PROMPT)
+    assert context in system
+    assert "Current date and time at the agent's location:" in system
+    assert system.index(context) < system.index("Current date and time")
+    roles = [message["role"] for message in seen[0]["messages"]]
+    assert roles == ["system", "user"]
+
+    seen.clear()
+    await brain.reply([], "hello")
+    system = seen[0]["messages"][0]["content"]
+    assert "THINGS YOU REMEMBER" not in system
+    assert system.startswith(SYSTEM_PROMPT)
+
+
+async def test_reply_runs_local_tools_and_saves_plain_text_results(tmp_path, monkeypatch):
+    monkeypatch.setenv("MEMORY_DB_PATH", str(tmp_path / "memory.db"))
+    requests: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        requests.append(payload)
+        if len(requests) == 1:
+            return chat_response(None, [
+                tool_call("remember_fact", {"fact": "The caller's dog is called Max."}, "call_1"),
+                tool_call("forget_fact", {"keyword": "nothing-matches"}, "call_2"),
+            ])
+        return chat_response("Noted, sir. Max is a fine name.")
+
+    events = []
+
+    async def on_tool(name: str, arguments: dict) -> None:
+        events.append((name, arguments))
+
+    brain = make_brain(handler)
+    reply = await brain.reply([], "remember that my dog is called Max", on_tool=on_tool)
+    assert reply == "Noted, sir. Max is a fine name."
+    assert events == [
+        ("remember_fact", {"fact": "The caller's dog is called Max."}),
+        ("forget_fact", {"keyword": "nothing-matches"}),
+    ]
+    tool_messages = [message for message in requests[1]["messages"] if message["role"] == "tool"]
+    assert [message["name"] for message in tool_messages] == ["remember_fact", "forget_fact"]
+    assert [message["tool_call_id"] for message in tool_messages] == ["call_1", "call_2"]
+    # Local tools feed back compact plain text, never a JSON blob.
+    assert tool_messages[0]["content"].startswith("Saved to memory (number 1):")
+    assert not tool_messages[0]["content"].lstrip().startswith("{")
+    assert tool_messages[1]["content"].startswith("No stored memory matched")
+    assert [row["fact"] for row in memory.list_memories()] == ["The caller's dog is called Max."]
+
+
+async def test_reply_handles_web_search_failure_without_crashing(monkeypatch):
+    import ddgs
+
+    class FailingDDGS:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc_info):
+            return False
+
+        def text(self, query, **kwargs):
+            raise ConnectionError("search backend unavailable")
+
+    monkeypatch.setattr(ddgs, "DDGS", FailingDDGS)
+    requests: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        requests.append(payload)
+        if len(requests) == 1:
+            return chat_response(None, [tool_call("web_search", {"query": "latest news"})])
+        return chat_response("I could not look that up just now, sir.")
+
+    brain = make_brain(handler)
+    reply = await brain.reply([], "what is the latest news?")
+    assert reply == "I could not look that up just now, sir."
+    tool_message = requests[1]["messages"][-1]
+    assert tool_message["role"] == "tool"
+    assert tool_message["content"].startswith("Web search failed (ConnectionError)")
+
+
+def test_clean_reply_removes_urls_markdown_and_raw_json():
+    assert clean_reply("**Sorted.**  It's done.") == "Sorted. It's done."
+    assert clean_reply("[The docs](https://example.com/guide) are online, sir.") == "The docs are online, sir."
+    assert clean_reply("More at https://example.com/page now, sir.") == "More at now, sir."
+    assert clean_reply("Visit www.example.com for details.") == "Visit for details."
+    assert clean_reply('{"answer": "Hello, sir."}') == ""
+    assert clean_reply('[{"tool": "web_search"}]') == ""
+    assert clean_reply("```json\n{\"ok\": true}\n```") == ""
+    assert clean_reply("## Heading") == "Heading"
+    assert clean_reply("- bullet point") == "bullet point"
+    assert clean_reply("Sunny \u2600\ufe0f today, sir.") == "Sunny today, sir."
+    assert clean_reply("2026. A fine year, sir.") == "2026. A fine year, sir."
+
+
+def test_system_prompt_describes_all_six_tools():
+    prompt = " ".join(SYSTEM_PROMPT.split())
+    for name in ("get_weather", "pc_command", "get_current_time", "web_search", "remember_fact", "forget_fact"):
+        assert name in prompt
+    assert "never speak URLs, JSON, result keys, code or markdown" in prompt

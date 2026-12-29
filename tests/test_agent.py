@@ -14,7 +14,7 @@ from app.agent import (
     CallSession,
 )
 from app.audio import FRAME_BYTES, AudioBridge
-from app.brain import BrainError
+from app.brain import FALLBACK_REPLY, BrainError
 from app.tts import TTSError
 from conftest import feed_audio, make_settings, silence_pcm, tone_pcm, wait_until
 
@@ -35,6 +35,12 @@ FAST_VAD = {
     "VAD_MIN_SPEECH_MS": "100",
     "VAD_MIN_THRESHOLD_DB": "-46",
 }
+
+
+@pytest.fixture(autouse=True)
+def _isolated_memory_db(tmp_path, monkeypatch):
+    """Keep every test away from the real data/memory.db (and isolated from each other)."""
+    monkeypatch.setenv("MEMORY_DB_PATH", str(tmp_path / "memory.db"))
 
 
 def clip(tag: int, seconds: float) -> bytes:
@@ -90,6 +96,7 @@ class FakeBrain:
         self.transcribe_error = transcribe_error
         self.transcribe_calls: list[bytes] = []
         self.reply_calls: list[tuple[list[dict], str]] = []
+        self.memory_contexts: list[str] = []
 
     async def transcribe(self, pcm: bytes) -> str:
         self.transcribe_calls.append(pcm)
@@ -97,8 +104,9 @@ class FakeBrain:
             raise self.transcribe_error
         return self.transcripts.pop(0) if self.transcripts else "hello"
 
-    async def reply(self, history: list[dict], text: str) -> str:
+    async def reply(self, history: list[dict], text: str, *, memory_context: str = "") -> str:
         self.reply_calls.append(([dict(item) for item in history], text))
+        self.memory_contexts.append(memory_context)
         if self.reply_delay:
             await asyncio.sleep(self.reply_delay)
         if self.reply_error is not None:
@@ -620,3 +628,98 @@ async def test_timed_out_limit_on_unit_clock():
     clock["now"] = 10.0
     # elapsed stays 0 until the session has started
     assert h.session.elapsed == 0.0
+
+
+# --------------------------------------------------------------------------- memory + TTS safety
+async def test_memories_are_loaded_at_call_start_and_passed_to_brain():
+    from app import memory as memory_module
+
+    memory_module.save_memory("The caller's favourite tea is cardamom chai.")
+    settings = fast_settings()
+    tts = FakeTTS(
+        seconds=0.2,
+        tags={GREETING_TEXT: TAG_GREETING, "First answer.": TAG_REPLY, "Second answer.": TAG_REPLY_2},
+    )
+    brain = FakeBrain(transcripts=["first question", "second question"], replies=["First answer.", "Second answer."])
+    h = Harness(settings, brain, tts)
+    await h.start()
+    assert await h.wait_listening()
+    await h.say(speech(0.3))
+    assert await wait_until(lambda: TAG_REPLY in h.tags(), 4.0)
+    assert await h.wait_listening()
+
+    # Saved mid-call: it belongs to the next call, because memories are read once at call start.
+    memory_module.save_memory("The caller works night shifts.")
+    await h.say(speech(0.3))
+    assert await wait_until(lambda: TAG_REPLY_2 in h.tags(), 4.0)
+    await h.stop()
+
+    assert len(brain.memory_contexts) == 2
+    first, second = brain.memory_contexts
+    assert first == second
+    assert "THINGS YOU REMEMBER ABOUT THE CALLER FROM PREVIOUS CALLS" in first
+    assert "- The caller's favourite tea is cardamom chai." in first
+    assert "night shifts" not in first
+
+
+async def test_call_without_memories_passes_an_empty_context():
+    settings = fast_settings()
+    tts = FakeTTS(seconds=0.2, tags={"Hello, sir.": TAG_REPLY})
+    brain = FakeBrain(transcripts=["hello"], replies=["Hello, sir."])
+    h = Harness(settings, brain, tts)
+    await h.start()
+    assert await h.wait_listening()
+    await h.say(speech(0.3))
+    assert await wait_until(lambda: TAG_REPLY in h.tags(), 4.0)
+    await h.stop()
+    assert brain.memory_contexts == [""]
+
+
+async def test_broken_memory_store_never_blocks_a_call(monkeypatch):
+    import app.agent as agent_module
+
+    def broken(*args, **kwargs):
+        raise RuntimeError("disk I/O error")
+
+    monkeypatch.setattr(agent_module, "format_memories_for_prompt", broken)
+    settings = fast_settings()
+    tts = FakeTTS(seconds=0.2, tags={"Still here, sir.": TAG_REPLY})
+    brain = FakeBrain(transcripts=["hello"], replies=["Still here, sir."])
+    h = Harness(settings, brain, tts)
+    await h.start()
+    assert await h.wait_listening()
+    await h.say(speech(0.3))
+    assert await wait_until(lambda: TAG_REPLY in h.tags(), 4.0)
+    await h.stop()
+    assert brain.memory_contexts == [""]
+    assert h.session.state == STATE_ENDED
+
+
+async def test_reply_is_sanitised_before_tts():
+    settings = fast_settings()
+    raw = "**Noted, sir.** [The details](https://example.com/x) are on your screen."
+    cleaned = "Noted, sir. The details are on your screen."
+    tts = FakeTTS(seconds=0.2, tags={GREETING_TEXT: TAG_GREETING, cleaned: TAG_REPLY})
+    brain = FakeBrain(transcripts=["open it"], replies=[raw])
+    h = Harness(settings, brain, tts)
+    await h.start()
+    assert await h.wait_listening()
+    await h.say(speech(0.3))
+    assert await wait_until(lambda: TAG_REPLY in h.tags(), 4.0)
+    await h.stop()
+    assert tts.calls == [GREETING_TEXT, cleaned]
+    assert h.session.history[-1] == {"role": "assistant", "content": cleaned}
+
+
+async def test_raw_json_reply_is_never_spoken():
+    settings = fast_settings()
+    tts = FakeTTS(seconds=0.2, tags={GREETING_TEXT: TAG_GREETING, FALLBACK_REPLY: TAG_APOLOGY})
+    brain = FakeBrain(transcripts=["status"], replies=['{"answer": "all good", "ok": true}'])
+    h = Harness(settings, brain, tts)
+    await h.start()
+    assert await h.wait_listening()
+    await h.say(speech(0.3))
+    assert await wait_until(lambda: TAG_APOLOGY in h.tags(), 4.0)
+    await h.stop()
+    assert tts.calls == [GREETING_TEXT, FALLBACK_REPLY]
+    assert all("{" not in line and "}" not in line for line in tts.calls)

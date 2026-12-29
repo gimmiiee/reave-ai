@@ -14,7 +14,8 @@ from collections import deque
 from typing import Any, Awaitable, Callable
 
 from .audio import FRAME_BYTES, AudioBridge
-from .brain import FALLBACK_REPLY, BrainError
+from .brain import FALLBACK_REPLY, BrainError, clean_reply
+from .memory import format_memories_for_prompt
 from .tts import TTSError
 from .vad import BurstDetector, Utterance, UtteranceDetector
 
@@ -84,6 +85,8 @@ class CallSession:
         self._pump_task: asyncio.Task | None = None
         self._started_at = 0.0
         self._finished = asyncio.Event()
+        # Long-term memories are read once at call start and injected into the system prompt.
+        self._memory_context = ""
 
     # ------------------------------------------------------------------ public API
     @property
@@ -185,7 +188,19 @@ class CallSession:
         self.detector.cancel()
 
     # ------------------------------------------------------------------ main loop
+    def _load_memory_context(self) -> str:
+        """Read stored memories once at call start; a broken database must never block a call."""
+        try:
+            return format_memories_for_prompt()
+        except Exception as exc:
+            logger.warning("Could not load long-term memories: %s", exc)
+            return ""
+
     async def _converse(self) -> None:
+        self._memory_context = self._load_memory_context()
+        if self._memory_context:
+            facts = sum(1 for line in self._memory_context.splitlines() if line.startswith("- "))
+            logger.info("Loaded %d remembered fact(s) for this call", facts)
         greeting = self.initial_message if self.direction == "outbound" else self._settings.greeting
         if not greeting:
             greeting = self._settings.greeting
@@ -244,8 +259,14 @@ class CallSession:
                 return
             self.last_user_text = text
             logger.info("Caller said: %s", text[:200])
-            reply = await self._brain.reply([dict(item) for item in self.history], text)
-            reply = " ".join(str(reply or "").split()) or FALLBACK_REPLY
+            # Memories gathered at call start ride along in the system prompt; the brain runs
+            # any tool calls (up to three rounds) and returns the final spoken line.
+            reply = await self._brain.reply(
+                [dict(item) for item in self.history], text, memory_context=self._memory_context
+            )
+            # Last line of defence before TTS: strip markdown, URLs and raw JSON from whatever
+            # comes back, so only plain speakable prose is ever voiced.
+            reply = clean_reply(str(reply or "")) or FALLBACK_REPLY
             if self._stop.is_set():
                 return
             pcm = await self._tts.synthesize(reply)
@@ -275,6 +296,7 @@ class CallSession:
 
         if pcm is None and problem_text:
             # The apology goes through TTS like any other line; if that fails too, stay quiet.
+            problem_text = clean_reply(problem_text) or TURN_ERROR_TEXT
             try:
                 pcm = await self._tts.synthesize(problem_text)
             except TTSError as exc:

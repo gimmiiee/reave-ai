@@ -5,8 +5,9 @@ A small, Docker-ready Python service that turns JARVIS into a real phone caller.
 - It registers a free [sip.linphone.org](https://sip.linphone.org) SIP account over TLS.
 - When something triggers `POST /call` (an n8n workflow, a cron job, a script), it rings **your own Linphone account**, reads the message aloud when you answer, and then stays on the line for a normal back-and-forth conversation.
 - You can also call the JARVIS account from Linphone and it answers and greets you.
-- Speech-to-text and the conversation use **Groq** (Whisper `whisper-large-v3-turbo` + `openai/gpt-oss-120b`); the voice is **Fish Audio** (`s3-pro-free`). Both APIs are called over plain HTTPS, so the container needs no microphone, sound card or PulseAudio.
-- Tools the model can use: `get_weather` (Open-Meteo, Islamabad) and `pc_command` (forwards a command to your Windows laptop's Local PC Bridge, the same bridge the PWA uses).
+- Speech-to-text and the conversation use **Groq** (Whisper `whisper-large-v3-turbo` + `openai/gpt-oss-20b`); the voice is **Fish Audio** (`s3-pro-free`). Both APIs are called over plain HTTPS, so the container needs no microphone, sound card or PulseAudio.
+- Tools the model can use in real time: `get_weather` (Open-Meteo, Islamabad), `pc_command` (forwards a command to your Windows laptop's Local PC Bridge, the same bridge the PWA uses), `get_current_time` (date and time in Pakistan, PKT), `web_search` (live web results via `ddgs`), `remember_fact` and `forget_fact`.
+- **Persistent memory:** facts the caller asks JARVIS to remember are stored in a small SQLite database at `data/memory.db` (the `jarvis-data` volume in Docker). They are injected into the system prompt at the start of every call.
 
 Everything runs headless: SIP/RTP goes through PJSIP (pjsua2) with a null sound device, and audio is bridged directly as 16 kHz mono PCM.
 
@@ -155,12 +156,12 @@ Add an **HTTP Request** node:
 1. **Inbound (you call JARVIS):** the call is answered immediately, JARVIS speaks `GREETING` (`JARVIS here, sir. How may I help?`) from the startup phrase cache, so answering never waits for a live Fish Audio request. A second simultaneous call gets "486 Busy Here".
 2. **Outbound (`POST /call`):** JARVIS speaks `message` as soon as you answer.
 3. **Listening:** voice activity detection cuts an utterance after about `VAD_SILENCE_MS` (750 ms) of silence, so mid-sentence pauses are not treated as the end of a turn. The PCM is sent to Groq Whisper.
-4. **Thinking:** the LLM may call `get_weather` or `pc_command`. JARVIS waits quietly and goes straight into the actual reply. Optionally set `ACK_ENABLED=true` and, if thinking takes longer than `ACK_DELAY_MS` / `FILLER_DELAY_MS`, he plays two pre-rendered phrases ("Yes, sir." then "One moment, sir.") from the cache in `/app/data` so the line never goes quiet.
-5. **Speaking:** the reply (1-2 short sentences) is synthesised by Fish Audio, converted to 16 kHz PCM by ffmpeg and streamed into the call.
+4. **Thinking:** the LLM may call tools in real time - `get_weather`, `pc_command`, `get_current_time`, `web_search`, `remember_fact` or `forget_fact` - for up to 3 tool rounds per turn, then answers in plain prose. JARVIS waits quietly and goes straight into the actual reply. Optionally set `ACK_ENABLED=true` and, if thinking takes longer than `ACK_DELAY_MS` / `FILLER_DELAY_MS`, he plays two pre-rendered phrases ("Yes, sir." then "One moment, sir.") from the cache in `/app/data` so the line never goes quiet.
+5. **Speaking:** the reply (1-2 short sentences) is cleaned so no markdown, URLs or raw JSON can be spoken, then synthesised by Fish Audio, converted to 16 kHz PCM by ffmpeg and streamed into the call.
 6. **Barge-in:** if you start talking while JARVIS is speaking (600 ms of speech), playback stops and what you said is treated as the next question.
 7. **Errors:** a tool/API failure is spoken as a short apology and is not remembered in the conversation history. The call stays up. The call ends automatically after `MAX_CALL_MINUTES` (30) or when either side hangs up.
 
-History keeps the last `MAX_HISTORY_MESSAGES` (16) messages per call; nothing is stored between calls.
+History keeps the last `MAX_HISTORY_MESSAGES` (16) messages per call. The only things that carry over between calls are the facts stored in `data/memory.db` (table `memories`, written by `remember_fact` and removed by `forget_fact`); delete that file or the `jarvis-data` volume to wipe them.
 
 ### PC Bridge protocol
 
@@ -185,7 +186,7 @@ History keeps the last `MAX_HISTORY_MESSAGES` (16) messages per call; nothing is
 | `SIP_PORT` / `SIP_REGISTRAR_URI` | 0 / auto | Only override if your provider is different |
 | `SIP_TLS_VERIFY` | `true` | Keep on unless debugging |
 | `GROQ_API_KEY` | - | Required |
-| `GROQ_CHAT_MODEL` | `openai/gpt-oss-120b` | |
+| `GROQ_CHAT_MODEL` | `openai/gpt-oss-20b` | |
 | `GROQ_STT_MODEL` | `whisper-large-v3-turbo` | |
 | `STT_LANGUAGE` | `en` | |
 | `FISH_API_KEY` | - | Required |
@@ -205,7 +206,8 @@ History keeps the last `MAX_HISTORY_MESSAGES` (16) messages per call; nothing is
 | `VAD_MIN_THRESHOLD_DB` / `VAD_NOISE_MARGIN_DB` | `-46` / `7` | VAD sensitivity; the noise floor adapts during a call |
 | `MAX_CALL_MINUTES` | `30` | Automatic hang-up |
 | `MAX_HISTORY_MESSAGES` | `16` | Per-call conversation memory |
-| `DATA_DIR` | `/app/data` in Docker, `./data` locally | Phrase cache; backed by the `jarvis-data` volume |
+| `DATA_DIR` | `/app/data` in Docker, `./data` locally | Phrase cache and `memory.db`; backed by the `jarvis-data` volume |
+| `MEMORY_DB_PATH` | `<DATA_DIR>/memory.db` | Optional override for the long-term memory database file |
 | `FFMPEG_BIN` | `ffmpeg` | |
 | `LOG_LEVEL` | `INFO` | Set `DEBUG` for SIP events |
 
@@ -268,7 +270,9 @@ sip-agent/
     config.py      .env parsing and validation
     sip_client.py  pjsua2 wrapper (the only module that imports pjsua2)
     agent.py       CallSession: greeting, VAD listen, reply, barge-in, hang-up rules
-    brain.py       Groq Whisper + chat + tools (get_weather, pc_command)
+    brain.py       Groq Whisper + chat + the tool-calling loop (weather, laptop, local tools)
+    tools.py       OpenAI tool schemas + executors: get_current_time, web_search, remember_fact, forget_fact
+    memory.py      SQLite long-term memory at data/memory.db (save/list/delete/format for prompt)
     tts.py         Fish Audio client and on-disk phrase cache
     audio.py       16 kHz frame buffer bridging the SIP audio port and the call session
     vad.py         energy VAD with adaptive noise floor
