@@ -156,11 +156,11 @@ async def test_llm_failure_or_blank_opener_falls_back_but_still_calls(tmp_path):
     assert await scheduler.tick() == "take your medicine"
     assert sip.calls == [(
         "sip:ghilman@sip.linphone.org",
-        "Hey Ghilmaan, just a quick nudge: take your medicine.",
+        "Just a quick nudge, sir: take your medicine.",
         "take your medicine",
     )]
     assert sip.calls[0][1] == reminder_fallback_opener("take your medicine")
-    assert "Reminder:" not in sip.calls[0][1]
+    assert "Reminder:" not in sip.calls[0][1] and "Ghilmaan" not in sip.calls[0][1]
 
     for blank in ("", "   "):
         memory.save_reminder("call the dentist", "2026-12-29T21:30")
@@ -168,7 +168,7 @@ async def test_llm_failure_or_blank_opener_falls_back_but_still_calls(tmp_path):
         assert await scheduler.tick() == "call the dentist"
         assert sip.calls[-1] == (
             "sip:ghilman@sip.linphone.org",
-            "Hey Ghilmaan, just a quick nudge: call the dentist.",
+            "Just a quick nudge, sir: call the dentist.",
             "call the dentist",
         )
 

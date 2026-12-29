@@ -772,9 +772,9 @@ def email_fallback_opener(mailbox: str, sender: str, summary: str) -> str:
     who = _one_line(sender, 60) or "someone"
     gist = _one_line(_speakable(summary), 160).rstrip(".")
     if gist:
-        line = f"Hey Ghilmaan, quick heads-up from your {box} mailbox: {gist}."
+        line = f"Quick heads-up, sir, from your {box} mailbox: {gist}."
     else:
-        line = f"Hey Ghilmaan, you have an important email from {who} in your {box} mailbox."
+        line = f"Quick heads-up, sir: you have an important email from {who} in your {box} mailbox."
     return _one_line(line, MAX_EMAIL_OPENER_CHARS)
 
 

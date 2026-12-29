@@ -871,7 +871,7 @@ async def test_tick_falls_back_to_plain_opener_when_brain_fails_or_returns_blank
     _use_fake_imap(monkeypatch)
     summary = "Ali asked if you are free for dinner tonight."
     expected = email_fallback_opener("Work", "Ali Khan <ali@example.com>", summary)
-    assert expected.startswith("Hey Ghilmaan, quick heads-up from your Work mailbox:")
+    assert expected.startswith("Quick heads-up, sir, from your Work mailbox:")
 
     for index, brain in enumerate((FakeOpenerBrain(error=RuntimeError("groq down")), FakeOpenerBrain(opener="   "), None)):
         work = make_account("Work")

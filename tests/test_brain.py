@@ -744,10 +744,13 @@ async def test_compose_reminder_opener_sends_message_and_pkt_time_to_groq():
 
 def test_reminder_call_instruction_matches_the_brief():
     assert REMINDER_CALL_INSTRUCTION == (
-        "You are calling Ghilmaan (spelled Ghilman, pronounced Ghilmaan) to remind him about something he asked "
-        "you to nudge him on. Open the call casually and naturally like a real assistant or friend in 1 short "
-        "spoken sentence (no robotic 'Reminder:' prefix, vary your wording naturally each time, and no markdown or symbols)."
+        "You are calling the user to remind him about something he asked you to nudge him on. Always address him as "
+        "'sir', never by name. Open the call casually and naturally like a real assistant or friend in 1 short "
+        "spoken sentence that includes 'sir', for example 'Just a quick nudge, sir: take your medicine' (no robotic "
+        "'Reminder:' prefix, vary your wording naturally each time, and no markdown or symbols)."
     )
+    assert "Ghilmaan" not in REMINDER_CALL_INSTRUCTION and "Ghilman" not in REMINDER_CALL_INSTRUCTION
+    assert "'sir'" in REMINDER_CALL_INSTRUCTION and "Just a quick nudge, sir" in REMINDER_CALL_INSTRUCTION
 
 
 async def test_compose_reminder_opener_cleans_markup_and_defaults_to_now():
@@ -767,14 +770,14 @@ async def test_compose_reminder_opener_uses_casual_fallback_on_failure_or_empty_
     brain = make_brain(unauthorized)
     fallback = await brain.compose_reminder_opener("take your medicine", now=REMINDER_NOW)
     assert fallback == reminder_fallback_opener("take your medicine")
-    assert fallback == "Hey Ghilmaan, just a quick nudge: take your medicine."
-    assert "Reminder:" not in fallback
+    assert fallback == "Just a quick nudge, sir: take your medicine."
+    assert "Reminder:" not in fallback and "Ghilmaan" not in fallback
 
     for content in ("   ", '{"opener": "hi"}', '{"opener": "hi"} trailing'):
         brain = make_brain(lambda request, content=content: chat_response(content))
         assert await brain.compose_reminder_opener("take your medicine", now=REMINDER_NOW) == fallback
 
-    assert reminder_fallback_opener("  ") == "Hey Ghilmaan, just a quick nudge as you asked."
+    assert reminder_fallback_opener("  ") == "Just a quick nudge, sir, as you asked."
 
 
 async def test_compose_reminder_opener_keeps_the_line_short():
@@ -845,11 +848,14 @@ def test_system_prompt_has_email_rules_and_send_confirmation():
 
 def test_email_call_instruction_matches_the_brief():
     assert EMAIL_CALL_INSTRUCTION == (
-        "You are calling Ghilmaan (spelled Ghilman, pronounced Ghilmaan) because an important email just arrived "
-        "in one of his mailboxes. Open the call casually and naturally like a real assistant or friend in 1 short "
-        "spoken sentence that mentions the mailbox, who sent the email and the gist of what they want (no robotic "
-        "prefix, vary your wording naturally each time, and no markdown, symbols or email addresses)."
+        "You are calling the user because an important email just arrived in one of his mailboxes. Always address "
+        "him as 'sir', never by name. Open the call casually and naturally like a real assistant or friend in 1 "
+        "short spoken sentence that includes 'sir' and mentions the mailbox, who sent the email and the gist of "
+        "what they want, for example 'Quick heads-up, sir: Ali emailed your Work inbox about dinner tonight' "
+        "(no robotic prefix, vary your wording naturally each time, and no markdown, symbols or email addresses)."
     )
+    assert "Ghilmaan" not in EMAIL_CALL_INSTRUCTION and "Ghilman" not in EMAIL_CALL_INSTRUCTION
+    assert "Quick heads-up, sir" in EMAIL_CALL_INSTRUCTION
 
 
 async def test_compose_email_opener_sends_details_and_pkt_time_to_groq():
@@ -904,8 +910,9 @@ async def test_compose_email_opener_uses_casual_fallback_on_failure_or_empty_rep
     summary = "Ali asked if you are free for dinner tonight."
     sender = "Ali Khan <ali@example.com>"
     fallback = email_fallback_opener("Work", sender, summary)
-    assert fallback == "Hey Ghilmaan, quick heads-up from your Work mailbox: Ali asked if you are free for dinner tonight."
-    assert fallback.startswith("Hey Ghilmaan") and len(fallback) <= MAX_EMAIL_OPENER_CHARS
+    assert fallback == "Quick heads-up, sir, from your Work mailbox: Ali asked if you are free for dinner tonight."
+    assert fallback.startswith("Quick heads-up, sir") and len(fallback) <= MAX_EMAIL_OPENER_CHARS
+    assert "Ghilmaan" not in fallback
 
     def unauthorized(request: httpx.Request) -> httpx.Response:
         return httpx.Response(401, json={"error": {"message": "Invalid API Key"}})
@@ -919,10 +926,10 @@ async def test_compose_email_opener_uses_casual_fallback_on_failure_or_empty_rep
 
     # No summary: a plain heads-up naming the mailbox, or a generic one when even that is missing.
     assert email_fallback_opener("Work", sender, "  ") == (
-        "Hey Ghilmaan, you have an important email from Ali Khan <ali@example.com> in your Work mailbox."
+        "Quick heads-up, sir: you have an important email from Ali Khan <ali@example.com> in your Work mailbox."
     )
     assert email_fallback_opener("", "", "") == (
-        "Hey Ghilmaan, you have an important email from someone in your inbox mailbox."
+        "Quick heads-up, sir: you have an important email from someone in your inbox mailbox."
     )
 
 

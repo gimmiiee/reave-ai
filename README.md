@@ -198,10 +198,10 @@ Reminders are stored in the `reminders` table of the same `data/memory.db` (`id`
 Every 30 seconds the scheduler checks for due reminders:
 
 - If a call is already active, or the SIP account is not registered yet, it leaves the reminder pending and tries again on the next tick.
-- Otherwise it marks the reminder done **first** (so a reminder can never ring twice), asks Groq for a casual, varied one-sentence opener - for example "Hey Ghilmaan, just a quick nudge to take your medicine." - and dials `TARGET_SIP_URI`.
+- Otherwise it marks the reminder done **first** (so a reminder can never ring twice), asks Groq for a casual, varied one-sentence opener that addresses the caller as "sir" - for example "Just a quick nudge, sir: take your medicine." - and dials `TARGET_SIP_URI`.
 - When you answer, JARVIS speaks that opener through Fish Audio TTS, then stays on the line and treats the call like any other: saying "snooze it 10 minutes" sets a fresh reminder for now plus that delay with the same message, and "got it, thanks" just ends the call.
 - The call's conversation history starts with a system note: "You placed this outbound call to remind Ghilmaan about: '<reminder message>'. You already opened the call by saying: '<opener>'." (followed by the opener as an assistant turn). That note stays pinned even when old turns are trimmed, so "why did you call?" or "did I tell you something?" is answered from the call itself instead of re-reading `list_reminders`.
-- If Groq is unreachable the opener falls back to "Hey Ghilmaan, just a quick nudge: <message>."
+- If Groq is unreachable the opener falls back to "Just a quick nudge, sir: <message>."
 - One reminder is dispatched per tick, the soonest due one first.
 
 During any call, `list_reminders` reads out the pending reminders ("number 1, Call Ali, tomorrow at 10:00 AM") and `cancel_reminder` removes one by its number.
@@ -244,7 +244,7 @@ Every 5 minutes the watcher checks each configured mailbox and triages new mail 
 - Only **unread** (`UNSEEN`) messages from the last 24 hours are considered, newest first, fetched read-only with `BODY.PEEK[]` so checking mail never marks it read in your mail app. Up to 25 messages per mailbox are inspected and each body is trimmed to about 400 characters of plain text.
 - Groq decides whether each email is `important` and writes a one-sentence spoken summary. Promotions, newsletters and automated noise are marked not important.
 - Every **successfully** triaged Message-ID is written to the `seen_emails` table in `data/memory.db` (first write wins), so each email is triaged and announced at most once, even across restarts. Mail without a Message-ID header gets a stable synthetic one. If the Groq triage request fails (a 429, a network error, an unreadable answer), that email is not recorded at all; the watcher stops that poll and tries again on the next 5-minute pass.
-- When an important email arrives, no call is active, SIP is registered and at least 10 minutes have passed since the last announcement call, Groq writes a casual one-sentence opener naming the mailbox, sender and gist, and JARVIS rings `TARGET_SIP_URI`. If Groq fails: "Hey Ghilmaan, quick heads-up from your Work mailbox: Ali asked if you are free for dinner tonight."
+- When an important email arrives, no call is active, SIP is registered and at least 10 minutes have passed since the last announcement call, Groq writes a casual one-sentence opener addressing the caller as "sir" and naming the mailbox, sender and gist, and JARVIS rings `TARGET_SIP_URI`. If Groq fails: "Quick heads-up, sir, from your Work mailbox: Ali asked if you are free for dinner tonight."
 - One call is placed per tick; if several important emails arrive together, the rest wait out the 10-minute cooldown.
 
 ### What the announcement call knows

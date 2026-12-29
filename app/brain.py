@@ -34,17 +34,19 @@ MAX_EMAIL_OPENER_CHARS = 240
 
 # The brief given to Groq when a reminder fires so the outbound call opens like a real person, not a robot.
 REMINDER_CALL_INSTRUCTION = (
-    "You are calling Ghilmaan (spelled Ghilman, pronounced Ghilmaan) to remind him about something he asked "
-    "you to nudge him on. Open the call casually and naturally like a real assistant or friend in 1 short "
-    "spoken sentence (no robotic 'Reminder:' prefix, vary your wording naturally each time, and no markdown or symbols)."
+    "You are calling the user to remind him about something he asked you to nudge him on. Always address him as "
+    "'sir', never by name. Open the call casually and naturally like a real assistant or friend in 1 short "
+    "spoken sentence that includes 'sir', for example 'Just a quick nudge, sir: take your medicine' (no robotic "
+    "'Reminder:' prefix, vary your wording naturally each time, and no markdown or symbols)."
 )
 
 # The brief given to Groq when an important email arrives and JARVIS calls to announce it.
 EMAIL_CALL_INSTRUCTION = (
-    "You are calling Ghilmaan (spelled Ghilman, pronounced Ghilmaan) because an important email just arrived "
-    "in one of his mailboxes. Open the call casually and naturally like a real assistant or friend in 1 short "
-    "spoken sentence that mentions the mailbox, who sent the email and the gist of what they want (no robotic "
-    "prefix, vary your wording naturally each time, and no markdown, symbols or email addresses)."
+    "You are calling the user because an important email just arrived in one of his mailboxes. Always address "
+    "him as 'sir', never by name. Open the call casually and naturally like a real assistant or friend in 1 "
+    "short spoken sentence that includes 'sir' and mentions the mailbox, who sent the email and the gist of "
+    "what they want, for example 'Quick heads-up, sir: Ali emailed your Work inbox about dinner tonight' "
+    "(no robotic prefix, vary your wording naturally each time, and no markdown, symbols or email addresses)."
 )
 
 WEATHER_CODES = {
@@ -299,8 +301,8 @@ def reminder_fallback_opener(message: str) -> str:
     """Casual opener used only when the LLM cannot write one (keeps reminder calls working offline)."""
     text = " ".join(str(message or "").split())
     if not text:
-        return "Hey Ghilmaan, just a quick nudge as you asked."
-    return _truncate_for_speech(f"Hey Ghilmaan, just a quick nudge: {text}.", MAX_REMINDER_OPENER_CHARS)
+        return "Just a quick nudge, sir, as you asked."
+    return _truncate_for_speech(f"Just a quick nudge, sir: {text}.", MAX_REMINDER_OPENER_CHARS)
 
 
 def _parse_arguments(raw: Any) -> dict:
