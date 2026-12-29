@@ -6,7 +6,7 @@ A small, Docker-ready Python service that turns JARVIS into a real phone caller.
 - When something triggers `POST /call` (an n8n workflow, a cron job, a script), it rings **your own Linphone account**, reads the message aloud when you answer, and then stays on the line for a normal back-and-forth conversation.
 - You can also call the JARVIS account from Linphone and it answers and greets you.
 - Speech-to-text and the conversation use **Groq** (Whisper `whisper-large-v3-turbo` + `openai/gpt-oss-20b`); the voice is **Fish Audio** (`s3-pro-free`). Both APIs are called over plain HTTPS, so the container needs no microphone, sound card or PulseAudio.
-- Tools the model can use in real time: `get_weather` (Open-Meteo, Islamabad), `pc_command` (forwards a command to your Windows laptop's Local PC Bridge, the same bridge the PWA uses), `get_current_time` (date and time in Pakistan, PKT), `web_search` (live web results via `ddgs`), `remember_fact` and `forget_fact`, `list_calendar_events` and `create_calendar_event` for Google Calendar (service account), `set_reminder`, `list_reminders` and `cancel_reminder` for proactive reminder calls, and `check_emails` and `send_email` for your configured mailboxes.
+- Tools the model can use in real time: `get_weather` (Open-Meteo, Islamabad), `pc_command` (forwards an allowlisted command to your Windows laptop's PC Bridge - see `pc_bridge/`), `get_current_time` (date and time in Pakistan, PKT), `web_search` (live web results via `ddgs`), `remember_fact` and `forget_fact`, `list_calendar_events` and `create_calendar_event` for Google Calendar (service account), `set_reminder`, `list_reminders` and `cancel_reminder` for proactive reminder calls, and `check_emails` and `send_email` for your configured mailboxes.
 - **Proactive reminders:** ask JARVIS to remind you of something ("remind me to take my medicine at 9:30 tonight"). A background check every 30 seconds rings `TARGET_SIP_URI` when the time comes, opens the call with a casual line written by Groq (not a robotic "Reminder:" message), and stays on the line so you can say "snooze it 10 minutes" or "got it, thanks".
 - **Email monitoring and sending:** connect one or more IMAP/SMTP mailboxes with `EMAIL_ACCOUNTS_JSON`. Every 5 minutes JARVIS checks unread mail from the last 24 hours and asks Groq to triage each new message, ignoring promos, newsletters and automated noise. When an important email arrives (and no call is active), he rings `TARGET_SIP_URI` with a casual one-sentence opener naming the mailbox, sender and gist, and stays on the line so you can ask "who sent it?" or say "reply to that and tell him yes". During any call, "any important emails?" uses `check_emails`, and `send_email` sends a new mail or reply only after repeating back the mailbox, recipient, subject and summary for you to confirm.
 - **Persistent memory:** facts the caller asks JARVIS to remember are stored in a small SQLite database at `data/memory.db` (the `jarvis-data` volume in Docker). They are injected into the system prompt at the start of every call. On startup any old memory mentioning the "Rilman" mishearing is replaced with "The user's name is spelled Ghilman and pronounced Ghilmaan."
@@ -59,9 +59,10 @@ TRIGGER_SECRET=some-long-random-string
 Optional:
 
 ```dotenv
-# Forward laptop commands (same bridge the PWA uses). Leave unset to disable pc_command.
-PC_BRIDGE_URL=https://your-bridge-host/command
-PC_BRIDGE_KEY=your_bridge_api_key
+# Forward laptop commands to the PC bridge in pc_bridge/ (or an HTTPS tunnel in front of it).
+# Leave unset to disable pc_command. PC_BRIDGE_KEY is still read as a legacy alias.
+PC_BRIDGE_URL=http://127.0.0.1:8765/action
+PC_BRIDGE_TOKEN=your_bridge_token
 
 # Who proactive reminder calls ring. Defaults to sip:ghilman@sip.linphone.org.
 TARGET_SIP_URI=sip:your_personal_username@sip.linphone.org
@@ -219,13 +220,15 @@ Reminder calls rely on the same SIP account and API keys as everything else; set
 
 ### PC Bridge protocol
 
-`pc_command` sends this JSON to `PC_BRIDGE_URL` with header `X-API-Key: <PC_BRIDGE_KEY>`:
+`pc_command` sends this JSON to `PC_BRIDGE_URL` with header `Authorization: Bearer <PC_BRIDGE_TOKEN>`:
 
 ```json
 {"action": "open_app", "target": "notepad", "text": ""}
 ```
 
-`action` is one of `open_app` (chrome, thunderbird, notepad, calculator, explorer, terminal, vscode), `open_url` (http/https only), `type_text`, `press_keys` (e.g. `ctrl+l`), `media` (play_pause, next, previous, volume_up, volume_down, mute) or `status`.
+`action` is one of `open_app` (chrome, thunderbird, notepad, calculator, explorer, terminal, vscode), `open_url` (http/https only), `type_text` (max 3000 chars), `press_keys` (an allowlisted combo such as `ctrl+l`, `alt+tab`, `ctrl+shift+t`; `win+r` and other shell-opening shortcuts are rejected), `media` (play_pause, next, previous, volume_up, volume_down, mute), `status`, `system_status` (battery, CPU, RAM, local time) or `lock`.
+
+The standalone bridge lives in [`pc_bridge/`](pc_bridge/README.md). It is a zero-dependency Python server that listens on `127.0.0.1:8765`, requires `Authorization: Bearer <PC_BRIDGE_TOKEN>` on every request (including `GET /health`), and never runs shell commands: apps, URLs and key combinations are strict allowlists. For a SIP agent running on a remote server, expose it through an HTTPS tunnel; `POST /`, `/action`, `/run` and `/command` are all accepted. The older PWA in the repository root still sends `X-API-Key`, which this bridge deliberately rejects. Startup, tunnel and Task Scheduler steps are in [`pc_bridge/README.md`](pc_bridge/README.md).
 
 ---
 
@@ -301,7 +304,7 @@ Email triage (both the background watcher and `check_emails`) uses `GROQ_EMAIL_A
 | `FISH_FORMAT` | `wav` | `wav` or `mp3` (both converted via ffmpeg) |
 | `TRIGGER_SECRET` | - | Required; checked against `X-Trigger-Secret` |
 | `HTTP_HOST` / `HTTP_PORT` | `0.0.0.0` / `8080` | |
-| `PC_BRIDGE_URL` / `PC_BRIDGE_KEY` | unset | Optional laptop bridge |
+| `PC_BRIDGE_URL` / `PC_BRIDGE_TOKEN` | unset | Optional laptop bridge; token is sent as `Authorization: Bearer`. `PC_BRIDGE_KEY` is a legacy fallback alias for the token |
 | `GOOGLE_CALENDAR_CREDENTIALS_JSON` | unset | Service-account key JSON (one line) or path to the key file; optional |
 | `GOOGLE_CALENDAR_ID` | unset | Calendar to read and add events to (share it with the service account email); optional |
 | `EMAIL_ACCOUNTS_JSON` | unset | JSON list of IMAP/SMTP mailboxes (`name`, `imap_host`, `imap_port`, `smtp_host`, `smtp_port`, `user`, `pass`); optional, unset disables email |
@@ -350,6 +353,7 @@ docker compose down && docker volume rm sip-agent_jarvis-data && docker compose 
 | Calls drop after ~30 minutes | `MAX_CALL_MINUTES` limit (by design) |
 | A reminder call did not arrive | Reminders are only dialled while SIP is registered and no other call is active (it stays pending and retries every 30 s). Check the logs for "reminder" warnings and confirm `TARGET_SIP_URI` |
 | An email announcement call did not arrive, or `check_emails` says email is not set up | Confirm `EMAIL_ACCOUNTS_JSON` is valid JSON with complete mailbox entries (the startup log lists the active mailboxes, and bad entries are skipped with a warning). Calls are only placed while SIP is registered, no other call is active and 10 minutes have passed since the last announcement; only unread mail from the last 24 hours is triaged. If calls work but email triage fails, check `GROQ_EMAIL_API_KEY` (or `GROQ_API_KEY`) and its Groq rate limit. Check the logs for "Email watcher" / "Email check failed" lines |
+| `pc_command` says the bridge rejected the token, or the laptop bridge never answers | Check that the bridge is running on the laptop and `PC_BRIDGE_TOKEN` matches the bridge's `PC_BRIDGE_TOKEN` exactly. A remote server needs an HTTPS tunnel URL (loopback `127.0.0.1` is only reachable from the laptop itself). See [`pc_bridge/README.md`](pc_bridge/README.md) |
 | Inbound call from Linphone does not arrive | Registration is over TLS with connection reuse, so it normally works behind NAT; if your server's network blocks it, place the call from JARVIS side via `POST /call` or set `SIP_TRANSPORT=tcp` |
 
 ## Development and self-checks
@@ -391,6 +395,7 @@ sip-agent/
     audio.py       16 kHz frame buffer bridging the SIP audio port and the call session
     vad.py         energy VAD with adaptive noise floor
     server.py      FastAPI: GET /health, POST /call
+  pc_bridge/       secure Windows PC bridge (server.py, README.md, requirements.txt)
   tests/           pytest suite + tests/harness loopback scripts
   Dockerfile, docker-compose.yml, .env.example, requirements*.txt
 ```

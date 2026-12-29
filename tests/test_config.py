@@ -126,15 +126,48 @@ def test_ack_can_be_enabled_explicitly():
     assert "ack=on" in settings.describe()
 
 
+def test_pc_bridge_token_is_preferred_with_legacy_key_fallback():
+    # PC_BRIDGE_TOKEN is the documented name.
+    settings = make_settings(PC_BRIDGE_URL="https://laptop.example/action", PC_BRIDGE_TOKEN="bridge-token-123")
+    assert settings.pc_bridge_token == "bridge-token-123"
+    assert settings.pc_bridge_key == "bridge-token-123"  # legacy alias property
+    assert settings.pc_bridge_url == "https://laptop.example/action"
+    assert "pc_bridge=configured" in settings.describe()
+
+    # PC_BRIDGE_KEY is still accepted as an older name for the same token.
+    legacy = make_settings(PC_BRIDGE_URL="https://laptop.example/action", PC_BRIDGE_KEY="legacy-key-456")
+    assert legacy.pc_bridge_token == "legacy-key-456"
+    assert legacy.pc_bridge_key == "legacy-key-456"
+
+    # When both are set, PC_BRIDGE_TOKEN wins.
+    both = make_settings(PC_BRIDGE_TOKEN="new-token", PC_BRIDGE_KEY="old-key")
+    assert both.pc_bridge_token == "new-token"
+
+    # A blank or whitespace-only PC_BRIDGE_TOKEN falls back to PC_BRIDGE_KEY.
+    for blank in ("", "   "):
+        fallback = make_settings(PC_BRIDGE_TOKEN=blank, PC_BRIDGE_KEY="legacy-key-456")
+        assert fallback.pc_bridge_token == "legacy-key-456"
+
+    # Unset or blank token means the bridge is reported as not configured.
+    for blank in ({}, {"PC_BRIDGE_TOKEN": "  ", "PC_BRIDGE_KEY": ""}):
+        unset = make_settings(PC_BRIDGE_URL="https://laptop.example/action", **blank)
+        assert unset.pc_bridge_token == ""
+        assert unset.pc_bridge_key == ""
+        assert "pc_bridge=not configured" in unset.describe()
+
+
 def test_describe_and_repr_do_not_leak_secrets():
-    settings = make_settings(PC_BRIDGE_URL="https://laptop.example/bridge", PC_BRIDGE_KEY="bridge-key-123")
+    settings = make_settings(
+        PC_BRIDGE_URL="https://laptop.example/action", PC_BRIDGE_TOKEN="bridge-token-123", PC_BRIDGE_KEY="bridge-key-456",
+    )
     described = settings.describe()
     assert "secret-pass" not in described
     assert "gsk_test" not in described
     assert "fish_test" not in described
     assert "trigger-secret" not in described
-    assert "bridge-key-123" not in described
+    assert "bridge-token-123" not in described
+    assert "bridge-key-456" not in described
     assert "jarvis_test@sip.linphone.org" in described
     text = repr(settings)
-    for secret in ("secret-pass", "gsk_test", "fish_test", "trigger-secret", "bridge-key-123"):
+    for secret in ("secret-pass", "gsk_test", "fish_test", "trigger-secret", "bridge-token-123", "bridge-key-456"):
         assert secret not in text

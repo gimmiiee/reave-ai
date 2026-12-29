@@ -59,7 +59,7 @@ async def run(settings: Settings) -> None:
         stt_model=settings.groq_stt_model,
         stt_language=settings.stt_language,
         pc_bridge_url=settings.pc_bridge_url,
-        pc_bridge_key=settings.pc_bridge_key,
+        pc_bridge_token=settings.pc_bridge_token,
         client=http,
     )
     tts = FishTTS(

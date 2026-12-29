@@ -1,0 +1,791 @@
+from __future__ import annotations
+
+import http.client
+import json
+import logging
+import socket
+import sys
+import threading
+from contextlib import contextmanager
+
+import pytest
+
+from pc_bridge import server as bridge
+
+
+# --------------------------------------------------------------------------- helpers
+@contextmanager
+def running_bridge(token: str = "test-bridge-token-0123456789", executor=None):
+    """Run a real loopback BridgeHTTPServer on an ephemeral port with a fake executor."""
+    calls: list = []
+
+    def fake_executor(payload):
+        calls.append(payload)
+        return {"ok": True, "action": str(payload.get("action", "")), "message": "Done."}
+
+    httpd = bridge.BridgeHTTPServer(("127.0.0.1", 0), token=token, executor=executor or fake_executor)
+    port = httpd.server_address[1]
+    thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+    thread.start()
+    try:
+        yield port, calls
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        thread.join(timeout=5)
+
+
+def call(port, method, path, *, token=None, body=None, headers=None):
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    try:
+        hdrs = dict(headers or {})
+        if token is not None:
+            hdrs["Authorization"] = f"Bearer {token}"
+        payload = None
+        if body is not None:
+            payload = body if isinstance(body, (bytes, bytearray)) else json.dumps(body).encode("utf-8")
+            hdrs.setdefault("Content-Type", "application/json")
+        conn.request(method, path, body=payload, headers=hdrs)
+        response = conn.getresponse()
+        raw = response.read()
+        parsed = json.loads(raw.decode("utf-8")) if raw else None
+        return response.status, {k.lower(): v for k, v in response.getheaders()}, parsed
+    finally:
+        conn.close()
+
+
+def raw_request(port, data: bytes):
+    with socket.create_connection(("127.0.0.1", port), timeout=10) as sock:
+        sock.sendall(data)
+        chunks = []
+        while True:
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+    head, _, body = b"".join(chunks).partition(b"\r\n\r\n")
+    lines = head.split(b"\r\n")
+    status = int(lines[0].decode("latin-1").split()[1])
+    headers = {}
+    for line in lines[1:]:
+        key, _, value = line.decode("latin-1").partition(":")
+        headers[key.strip().lower()] = value.strip()
+    return status, headers, body
+
+
+TOKEN = "test-bridge-token-0123456789"
+
+
+# --------------------------------------------------------------------------- token handling
+def test_token_from_env_requires_a_non_empty_token():
+    with pytest.raises(bridge.BridgeConfigError) as info:
+        bridge.token_from_env({})
+    assert "PC_BRIDGE_TOKEN" in str(info.value)
+    assert "python -c" in str(info.value)
+
+    for blank in ("", "   ", "\t\n"):
+        with pytest.raises(bridge.BridgeConfigError):
+            bridge.token_from_env({"PC_BRIDGE_TOKEN": blank})
+
+    # The legacy PC_BRIDGE_KEY name is a SIP-agent concern; the bridge itself only reads PC_BRIDGE_TOKEN.
+    with pytest.raises(bridge.BridgeConfigError):
+        bridge.token_from_env({"PC_BRIDGE_KEY": "legacy"})
+
+
+def test_token_from_env_trims_and_rejects_embedded_whitespace():
+    assert bridge.token_from_env({"PC_BRIDGE_TOKEN": "  abc123  "}) == "abc123"
+    with pytest.raises(bridge.BridgeConfigError) as info:
+        bridge.token_from_env({"PC_BRIDGE_TOKEN": "abc 123"})
+    assert "spaces" in str(info.value)
+    with pytest.raises(bridge.BridgeConfigError):
+        bridge.token_from_env({"PC_BRIDGE_TOKEN": "abc\n123"})
+
+
+def test_token_from_env_reads_the_process_environment(monkeypatch):
+    monkeypatch.setenv("PC_BRIDGE_TOKEN", "env-token-xyz")
+    assert bridge.token_from_env() == "env-token-xyz"
+    monkeypatch.delenv("PC_BRIDGE_TOKEN")
+    with pytest.raises(bridge.BridgeConfigError):
+        bridge.token_from_env()
+
+
+def test_token_matches_only_the_exact_bearer_header():
+    assert bridge.token_matches("Bearer abc123", "abc123") is True
+    assert bridge.token_matches("bearer abc123", "abc123") is True
+    assert bridge.token_matches("  Bearer abc123  ", "abc123") is True
+    assert bridge.token_matches("Bearer\tabc123", "abc123") is True
+
+    for bad in (
+        None,
+        "",
+        "abc123",
+        "Basic abc123",
+        "Token abc123",
+        "Bearer",
+        "Bearer ",
+        "Bearer abc124",
+        "Bearer abc123 extra",
+        "Bearer abc1234",
+        "Bearer  abc 123",
+        "X-API-Key: abc123",
+    ):
+        assert bridge.token_matches(bad, "abc123") is False, bad
+    # An empty expected token never matches anything.
+    assert bridge.token_matches("Bearer ", "") is False
+    assert bridge.token_matches("Bearer abc", "") is False
+
+
+# --------------------------------------------------------------------------- URL validation
+def test_validate_url_allows_only_well_formed_http_and_https():
+    assert bridge.validate_url("https://example.com/path?q=1#frag") == "https://example.com/path?q=1#frag"
+    assert bridge.validate_url("  http://example.com  ") == "http://example.com"
+    assert bridge.validate_url("HTTPS://EXAMPLE.COM/") == "HTTPS://EXAMPLE.COM/"
+
+    for bad in (
+        "",
+        "   ",
+        "example.com",
+        "javascript:alert(1)",
+        "file:///C:/Windows/System32/cmd.exe",
+        "ms-settings:privacy",
+        "ftp://example.com/file",
+        "mailto:someone@example.com",
+        "data:text/html,<script>alert(1)</script>",
+        "http://",
+        "https:///path",
+        "https://exa mple.com",
+        "https://example.com/\nnext",
+        "https://example.com/\x00",
+        "https://example.com/" + "a" * 800,
+        None,
+        123,
+        ["https://example.com"],
+    ):
+        with pytest.raises(bridge.BridgeError) as info:
+            bridge.validate_url(bad)
+        assert info.value.status == 400
+
+
+# --------------------------------------------------------------------------- command normalization
+def test_normalize_open_app_uses_a_strict_allowlist_and_aliases():
+    assert bridge.normalize_command({"action": "OPEN_APP", "target": " Google Chrome "}) == {
+        "action": "open_app", "target": "chrome", "text": "",
+    }
+    assert bridge.normalize_command({"action": "open_app", "target": "Windows Terminal"})["target"] == "terminal"
+    assert bridge.normalize_command({"action": "open_app", "target": "vs code"})["target"] == "vscode"
+    assert bridge.normalize_command({"action": "open_app", "target": "Files"})["target"] == "explorer"
+    for app in bridge.ALLOWED_APPS:
+        assert bridge.normalize_command({"action": "open_app", "target": app})["target"] == app
+
+    for bad in ("", "cmd.exe", "powershell.exe", "notepad.exe", "evil", "notepad; calc", "chrome && calc", "..\\calc", None, 5):
+        with pytest.raises(bridge.BridgeError) as info:
+            bridge.normalize_command({"action": "open_app", "target": bad})
+        assert "allowlist" in info.value.message
+
+
+def test_normalize_open_url_requires_http_or_https():
+    assert bridge.normalize_command({"action": "open_url", "target": "https://example.com"})["target"] == "https://example.com"
+    assert bridge.normalize_command({"action": "open_url", "target": " http://example.com/x "})["target"] == "http://example.com/x"
+    for bad in ("example.com", "javascript:alert(1)", "file:///C:/x", "", None):
+        with pytest.raises(bridge.BridgeError):
+            bridge.normalize_command({"action": "open_url", "target": bad})
+
+
+def test_normalize_type_text_enforces_length_and_content():
+    assert bridge.normalize_command({"action": "type_text", "text": "Hello world", "target": "ignored"}) == {
+        "action": "type_text", "target": "", "text": "Hello world",
+    }
+    assert bridge.normalize_command({"action": "type_text", "text": "x" * 3000})["text"] == "x" * 3000
+    for bad in ("", "   ", "x" * 3001, "bad\x00text", None, 42):
+        with pytest.raises(bridge.BridgeError):
+            bridge.normalize_command({"action": "type_text", "text": bad})
+
+
+def test_normalize_press_keys_only_accepts_the_allowlist():
+    assert bridge.normalize_command({"action": "press_keys", "target": "Control + Shift + T"})["target"] == "ctrl+shift+t"
+    assert bridge.normalize_command({"action": "press_keys", "target": "Cmd + Space"})["target"] == "win+space"
+    assert bridge.normalize_command({"action": "press_keys", "target": "WIN+D"})["target"] == "win+d"
+    assert bridge.normalize_command({"action": "press_keys", "target": " alt + f4 "})["target"] == "alt+f4"
+
+    for bad in (
+        "", "win+r", "Win + R", "cmd+r", "command+r", "ctrl+alt+delete", "ctrl+alt+del",
+        "alt+f4; calc", "f4", "ctrl", "a", "win+x", "x" * 100, None,
+    ):
+        with pytest.raises(bridge.BridgeError):
+            bridge.normalize_command({"action": "press_keys", "target": bad})
+
+    # The Run dialog shortcut is deliberately excluded from the allowlist itself.
+    assert "win+r" not in bridge.ALLOWED_KEYS
+    assert all("r" not in combo.split("+") for combo in bridge.ALLOWED_KEYS if combo.startswith("win+"))
+
+
+def test_every_allowed_key_combo_is_mappable_to_windows_virtual_keys():
+    for combo in bridge.ALLOWED_KEYS:
+        tokens = combo.split("+")
+        assert len(tokens) == len(set(tokens)), combo
+        assert len(tokens) >= 1
+        for token in tokens:
+            assert bridge._key_vk(token) > 0, (combo, token)
+    assert bridge._key_vk("f4") == 0x73
+    assert bridge._key_vk("a") == ord("A")
+    assert bridge._key_vk("7") == ord("7")
+    for bad in ("!", "", "f5", "alt+ctrl", "ctrl+r"):
+        with pytest.raises(bridge.BridgeError):
+            bridge._key_vk(bad)
+
+
+def test_normalize_media_maps_aliases_and_rejects_unknown_commands():
+    assert bridge.normalize_command({"action": "media", "target": "play"})["target"] == "play_pause"
+    assert bridge.normalize_command({"action": "media", "target": " Pause "})["target"] == "play_pause"
+    assert bridge.normalize_command({"action": "media", "target": "play/pause"})["target"] == "play_pause"
+    assert bridge.normalize_command({"action": "media", "target": "volume_up"})["target"] == "volume_up"
+    assert bridge.normalize_command({"action": "media", "target": "Mute"})["target"] == "mute"
+    for bad in ("", "nonsense", "eject", "format_disk", None):
+        with pytest.raises(bridge.BridgeError):
+            bridge.normalize_command({"action": "media", "target": bad})
+
+
+def test_normalize_argumentless_actions_and_aliases():
+    for action in ("status", "system_status", "lock"):
+        assert bridge.normalize_command({"action": action, "target": "stray", "text": "stray"}) == {
+            "action": action, "target": "", "text": "",
+        }
+    assert bridge.normalize_command({"action": "lock_pc"})["action"] == "lock"
+    assert bridge.normalize_command({"action": "LOCK_WORKSTATION"})["action"] == "lock"
+    assert bridge.normalize_command({"action": " status "})["action"] == "status"
+
+
+def test_normalize_rejects_unknown_actions_and_bad_payloads():
+    for bad in ("", "run_command", "shell", "exec", "shutdown", "restart", "delete_file", None, 7):
+        with pytest.raises(bridge.BridgeError) as info:
+            bridge.normalize_command({"action": bad})
+        assert info.value.status == 400
+    for payload in ([], "status", 5, None):
+        with pytest.raises(bridge.BridgeError):
+            bridge.normalize_command(payload)
+    # Extra fields are ignored, never forwarded.
+    command = bridge.normalize_command({"action": "status", "shell": "calc.exe", "cmd": "whoami"})
+    assert command == {"action": "status", "target": "", "text": ""}
+
+
+# --------------------------------------------------------------------------- execute_command
+def test_execute_command_runs_the_matching_handler_with_the_normalized_command():
+    seen = []
+
+    def fake_open(command):
+        seen.append(command)
+        return {"ok": True, "message": f"Opened {command['target']}."}
+
+    result = bridge.execute_command(
+        {"action": "open_app", "target": "Google Chrome", "text": "ignored", "extra": "ignored"},
+        handlers={"open_app": fake_open},
+    )
+    assert result == {"ok": True, "action": "open_app", "message": "Opened chrome."}
+    assert seen == [{"action": "open_app", "target": "chrome", "text": ""}]
+
+
+def test_execute_command_default_status_handler_has_no_side_effects():
+    result = bridge.execute_command({"action": "status"})
+    assert result == {"ok": True, "action": "status", "message": "Bridge is online and ready."}
+
+
+def test_execute_command_requires_a_handler_and_validates_first():
+    with pytest.raises(bridge.BridgeError) as info:
+        bridge.execute_command({"action": "status"}, handlers={})
+    assert info.value.status == 400
+
+    called = []
+    with pytest.raises(bridge.BridgeError):
+        bridge.execute_command({"action": "open_app", "target": "evil"}, handlers={"open_app": lambda c: called.append(c) or {}})
+    assert called == []
+
+
+def test_execute_command_system_status_uses_collect_and_format(monkeypatch):
+    fake_status = {
+        "platform": "win32",
+        "local_time": "2026-12-30T21:30:00+05:00",
+        "timezone": "PKT",
+        "battery": {"percent": 82, "plugged_in": True, "charging": False},
+        "cpu_percent": 7,
+        "memory": {"percent_used": 61, "total_mb": 16384, "available_mb": 6390},
+    }
+    monkeypatch.setattr(bridge, "collect_system_status", lambda: fake_status)
+    monkeypatch.setattr(bridge, "format_status_message", lambda status: "Battery 82% (plugged in); CPU 7%.")
+    result = bridge.execute_command({"action": "system_status"})
+    assert result == {
+        "ok": True, "action": "system_status", "message": "Battery 82% (plugged in); CPU 7%.", "system": fake_status,
+    }
+
+
+def test_execute_command_default_handlers_are_wired_to_windows_helpers(monkeypatch):
+    recorded = {}
+
+    def record(name, result=None):
+        def handler(*args, **kwargs):
+            recorded.setdefault(name, []).append((args, kwargs))
+            return result
+        return handler
+
+    monkeypatch.setattr(bridge, "_launch_app", record("launch"))
+    monkeypatch.setattr(bridge, "_open_url", record("url"))
+    monkeypatch.setattr(bridge, "_type_text", record("type"))
+    monkeypatch.setattr(bridge, "_press_keys", record("keys"))
+    monkeypatch.setattr(bridge, "_send_media_key", record("media"))
+    monkeypatch.setattr(bridge, "_lock_workstation", record("lock"))
+
+    assert bridge.execute_command({"action": "open_app", "target": "notepad"})["message"] == "Opened Notepad."
+    assert bridge.execute_command({"action": "open_url", "target": "https://example.com"})["message"].startswith("Opened")
+    assert bridge.execute_command({"action": "type_text", "text": "hello"})["message"] == "Typed the text."
+    assert bridge.execute_command({"action": "press_keys", "target": "ctrl+l"})["message"] == "Pressed ctrl+l."
+    assert bridge.execute_command({"action": "media", "target": "mute"})["message"] == "Toggled mute."
+    assert bridge.execute_command({"action": "lock"})["message"] == "Locked the laptop."
+    assert recorded["launch"] == [(("notepad",), {})]
+    assert recorded["url"] == [(("https://example.com",), {})]
+    assert recorded["type"] == [(("hello",), {})]
+    assert recorded["keys"] == [(("ctrl+l",), {})]
+    assert recorded["media"] == [(("mute",), {})]
+    assert recorded["lock"] == [((), {})]
+
+
+# --------------------------------------------------------------------------- Windows helpers without side effects
+@pytest.mark.parametrize("app", bridge.ALLOWED_APPS)
+def test_launch_candidates_are_fixed_commands_for_each_allowed_app(app):
+    candidates = bridge._launch_candidates(app)
+    assert candidates
+    for candidate in candidates:
+        assert isinstance(candidate, list) and candidate
+        assert all(isinstance(part, str) and part for part in candidate)
+        assert candidate[0].lower().endswith((".exe", ".cmd", ".bat"))
+    # Fixed lookup table: same input, same commands, and nothing request-controlled is involved.
+    assert candidates == bridge._launch_candidates(app)
+
+
+def test_resolve_app_command_handles_executables_and_cmd_shims(monkeypatch, tmp_path):
+    # Absolute candidates are used when the file exists; a missing earlier candidate is skipped.
+    real_exe = tmp_path / "fake-app.exe"
+    real_exe.write_bytes(b"")
+    missing_exe = tmp_path / "missing-app.exe"
+    monkeypatch.setattr(bridge.shutil, "which", lambda name: None)
+    monkeypatch.setattr(bridge, "_launch_candidates", lambda app: [[str(missing_exe)], [str(real_exe), "--flag"], ["fake-app.exe"]])
+    assert bridge._resolve_app_command("notepad") == [str(real_exe), "--flag"]
+
+    # Bare names are located on PATH; a batch shim runs through cmd.exe with fixed arguments only.
+    monkeypatch.setattr(bridge, "_launch_candidates", lambda app: [["code.cmd"], ["code.exe"]])
+    monkeypatch.setattr(bridge.shutil, "which", lambda name: r"C:\Users\me\AppData\Roaming\npm\code.cmd" if name == "code.cmd" else None)
+    resolved = bridge._resolve_app_command("vscode")
+    assert resolved[0].lower().endswith("cmd.exe")
+    assert resolved[1] == "/c"
+    assert resolved[2].endswith("code.cmd")
+
+    # Nothing found raises a BridgeError that does not expose internals.
+    monkeypatch.setattr(bridge, "_launch_candidates", lambda app: [[str(missing_exe)], ["missing-on-path.exe"]])
+    monkeypatch.setattr(bridge.shutil, "which", lambda name: None)
+    with pytest.raises(bridge.BridgeError) as info:
+        bridge._resolve_app_command("thunderbird")
+    assert "Could not find Thunderbird" in info.value.message
+
+
+def test_launch_app_uses_a_new_console_only_for_terminal(monkeypatch):
+    monkeypatch.setattr(bridge, "_resolve_app_command", lambda app: [f"{app}.exe"])
+    calls = []
+    monkeypatch.setattr(bridge, "_run_detached", lambda args, **kwargs: calls.append((args, kwargs)))
+    bridge._launch_app("notepad")
+    bridge._launch_app("terminal")
+    assert calls == [(["notepad.exe"], {"new_console": False}), (["terminal.exe"], {"new_console": True})]
+
+
+def test_run_detached_never_uses_a_shell(monkeypatch):
+    monkeypatch.setattr(bridge.sys, "platform", "win32")
+    popen_calls = []
+
+    class FakePopen:
+        def __init__(self, args, **kwargs):
+            popen_calls.append((args, kwargs))
+
+    monkeypatch.setattr(bridge.subprocess, "Popen", FakePopen)
+    bridge._run_detached([r"C:\Windows\System32\notepad.exe"])
+    args, kwargs = popen_calls[0]
+    assert args == [r"C:\Windows\System32\notepad.exe"]
+    assert kwargs["shell"] is False
+    assert kwargs["close_fds"] is True
+    assert kwargs["stdin"] is bridge.subprocess.DEVNULL
+    if hasattr(bridge.subprocess, "CREATE_NEW_CONSOLE"):
+        assert not kwargs["creationflags"] & bridge.subprocess.CREATE_NEW_CONSOLE
+    bridge._run_detached(["powershell.exe", "-NoExit"], new_console=True)
+    args, kwargs = popen_calls[1]
+    assert args == ["powershell.exe", "-NoExit"]
+    if hasattr(bridge.subprocess, "CREATE_NEW_CONSOLE"):
+        assert kwargs["creationflags"] & bridge.subprocess.CREATE_NEW_CONSOLE
+
+    def failing(args, **kwargs):
+        raise OSError("nope")
+
+    monkeypatch.setattr(bridge.subprocess, "Popen", failing)
+    with pytest.raises(bridge.BridgeError) as info:
+        bridge._run_detached(["notepad.exe"])
+    assert info.value.status == 500
+
+
+def test_run_detached_and_launch_refuse_non_windows(monkeypatch):
+    monkeypatch.setattr(bridge.sys, "platform", "linux")
+    with pytest.raises(bridge.BridgeError) as info:
+        bridge._run_detached(["notepad.exe"])
+    assert info.value.status == 400 and "Windows" in info.value.message
+
+
+def test_open_url_uses_os_startfile_on_windows_and_revalidates(monkeypatch):
+    opened = []
+    monkeypatch.setattr(bridge.sys, "platform", "win32")
+    monkeypatch.setattr(bridge.os, "startfile", opened.append, raising=False)
+    bridge._open_url("https://example.com/a")
+    assert opened == ["https://example.com/a"]
+    with pytest.raises(bridge.BridgeError):
+        bridge._open_url("javascript:alert(1)")
+    assert opened == ["https://example.com/a"]
+
+
+def test_open_url_falls_back_to_webbrowser_elsewhere(monkeypatch):
+    opened = []
+    monkeypatch.setattr(bridge.sys, "platform", "linux")
+    monkeypatch.setattr(bridge.webbrowser, "open", lambda url, new=0: opened.append((url, new)) or True)
+    bridge._open_url("https://example.com/b")
+    assert opened == [("https://example.com/b", 2)]
+    monkeypatch.setattr(bridge.webbrowser, "open", lambda url, new=0: False)
+    with pytest.raises(bridge.BridgeError) as info:
+        bridge._open_url("https://example.com/c")
+    assert info.value.status == 500
+
+
+def test_press_keys_and_media_map_to_virtual_keys(monkeypatch):
+    sent = []
+    monkeypatch.setattr(bridge, "_send_virtual_key", lambda vk, **kwargs: sent.append((vk, kwargs)))
+    bridge._press_keys("ctrl+shift+t")
+    bridge._press_keys("enter")
+    bridge._send_media_key("play_pause")
+    bridge._send_media_key("mute")
+    assert sent == [
+        (ord("T"), {"modifiers": (0x11, 0x10)}),
+        (0x0D, {"modifiers": ()}),
+        (0xB3, {}),
+        (0xAD, {}),
+    ]
+    with pytest.raises(bridge.BridgeError):
+        bridge._press_keys("win+r")
+    with pytest.raises(bridge.BridgeError):
+        bridge._send_media_key("eject")
+
+
+# --------------------------------------------------------------------------- system status
+def test_collect_system_status_gathers_available_parts(monkeypatch):
+    monkeypatch.setattr(bridge, "_battery_status", lambda: {"percent": 82, "plugged_in": True, "charging": False})
+    monkeypatch.setattr(bridge, "_cpu_percent", lambda: 7)
+    monkeypatch.setattr(bridge, "_memory_status", lambda: {"percent_used": 61, "total_mb": 16384, "available_mb": 6390})
+    monkeypatch.setattr(bridge, "_clock_status", lambda: {"local_time": "2026-12-30T21:30:00+05:00", "timezone": "PKT"})
+    status = bridge.collect_system_status()
+    assert status == {
+        "platform": sys.platform,
+        "local_time": "2026-12-30T21:30:00+05:00",
+        "timezone": "PKT",
+        "battery": {"percent": 82, "plugged_in": True, "charging": False},
+        "cpu_percent": 7,
+        "memory": {"percent_used": 61, "total_mb": 16384, "available_mb": 6390},
+    }
+
+
+def test_collect_system_status_omits_unavailable_parts(monkeypatch):
+    monkeypatch.setattr(bridge, "_battery_status", lambda: None)
+    monkeypatch.setattr(bridge, "_cpu_percent", lambda: None)
+    monkeypatch.setattr(bridge, "_memory_status", lambda: None)
+    monkeypatch.setattr(bridge, "_clock_status", lambda: {"local_time": "2026-12-30T21:30:00+05:00", "timezone": "PKT"})
+    status = bridge.collect_system_status()
+    assert status == {"platform": sys.platform, "local_time": "2026-12-30T21:30:00+05:00", "timezone": "PKT"}
+
+
+def test_format_status_message_builds_one_spoken_sentence():
+    assert bridge.format_status_message({
+        "local_time": "2026-12-30T21:30:00+05:00",
+        "battery": {"percent": 82, "plugged_in": True, "charging": False},
+        "cpu_percent": 7,
+        "memory": {"percent_used": 61},
+    }) == "Battery 82% (plugged in); CPU 7%; RAM 61% used; local time 9:30 PM."
+
+    assert bridge.format_status_message({
+        "local_time": "2026-12-30T09:05:00+05:00",
+        "battery": {"percent": 45, "plugged_in": False, "charging": False},
+    }) == "Battery 45% (on battery); local time 9:05 AM."
+
+    assert bridge.format_status_message({
+        "battery": {"percent": 50, "plugged_in": True, "charging": True},
+        "cpu_percent": 0,
+    }) == "Battery 50% (plugged in), charging; CPU 0%."
+
+    assert bridge.format_status_message({"battery": {"percent": None}, "local_time": "2026-12-30T00:05:00+05:00"}) == (
+        "Battery level unknown; local time 12:05 AM."
+    )
+    # Desktop PCs report no battery at all; unparseable times are passed through plainly.
+    assert bridge.format_status_message({"cpu_percent": 12, "local_time": "around noon"}) == "CPU 12%; local time around noon."
+    assert bridge.format_status_message({}) == "The laptop status is unavailable."
+
+
+# --------------------------------------------------------------------------- config helpers
+def test_port_from_env_defaults_range_and_errors(monkeypatch):
+    assert bridge.port_from_env({}) == 8765
+    assert bridge.port_from_env({"PC_BRIDGE_PORT": ""}) == 8765
+    assert bridge.port_from_env({"PC_BRIDGE_PORT": " 9000 "}) == 9000
+    for bad in ("0", "65536", "-1", "abc", "80.5"):
+        with pytest.raises(bridge.BridgeConfigError):
+            bridge.port_from_env({"PC_BRIDGE_PORT": bad})
+    monkeypatch.setenv("PC_BRIDGE_PORT", "9123")
+    assert bridge.port_from_env() == 9123
+
+
+def test_server_class_refuses_an_empty_token():
+    with pytest.raises(bridge.BridgeConfigError):
+        bridge.BridgeHTTPServer(("127.0.0.1", 0), token="")
+
+
+def test_main_exits_with_code_2_when_the_token_is_missing(monkeypatch, capsys):
+    monkeypatch.delenv("PC_BRIDGE_TOKEN", raising=False)
+    assert bridge.main() == 2
+    captured = capsys.readouterr()
+    assert "Configuration error" in captured.err and "PC_BRIDGE_TOKEN" in captured.err
+
+
+def test_main_exits_with_code_2_when_the_port_is_invalid(monkeypatch, capsys):
+    monkeypatch.setenv("PC_BRIDGE_TOKEN", TOKEN)
+    monkeypatch.setenv("PC_BRIDGE_PORT", "not-a-port")
+    assert bridge.main() == 2
+    assert "PC_BRIDGE_PORT" in capsys.readouterr().err
+
+
+# --------------------------------------------------------------------------- HTTP: authentication
+def test_health_requires_a_valid_bearer_token():
+    with running_bridge() as (port, calls):
+        status, headers, payload = call(port, "GET", "/health", token=TOKEN)
+        assert status == 200
+        assert headers["content-type"].startswith("application/json")
+        assert headers["cache-control"] == "no-store"
+        assert payload["ok"] is True
+        assert payload["service"] == "jarvis-pc-bridge"
+        assert payload["version"] == bridge.VERSION
+        assert payload["message"] == "Bridge is online and ready."
+
+        status, _, payload = call(port, "GET", "/status", token=TOKEN)
+        assert status == 200 and payload["ok"] is True
+        status, _, payload = call(port, "GET", "/health?probe=1", token=TOKEN)
+        assert status == 200 and payload["ok"] is True
+
+        for headers in (
+            {},
+            {"Authorization": ""},
+            {"Authorization": "Bearer"},
+            {"Authorization": "Bearer "},
+            {"Authorization": f"Bearer {TOKEN}x"},
+            {"Authorization": f"Bearer {TOKEN} extra"},
+            {"Authorization": f"Basic {TOKEN}"},
+            {"Authorization": f"Token {TOKEN}"},
+            {"X-API-Key": TOKEN},
+            {"X-API-Key": "legacy-key"},
+        ):
+            status, response_headers, payload = call(port, "GET", "/health", headers=headers)
+            assert status == 401, headers
+            assert response_headers["www-authenticate"].startswith("Bearer")
+            assert payload == {"ok": False, "error": "Unauthorized"}
+        assert calls == []
+
+
+def test_every_route_and_verb_checks_auth_before_anything_else():
+    with running_bridge() as (port, calls):
+        targets = [
+            ("GET", "/health"), ("GET", "/status"), ("GET", "/"), ("GET", "/action"), ("GET", "/nope"),
+            ("POST", "/"), ("POST", "/action"), ("POST", "/run"), ("POST", "/command"), ("POST", "/nope"),
+            ("PUT", "/action"), ("PATCH", "/health"), ("DELETE", "/action"), ("HEAD", "/health"), ("OPTIONS", "/"),
+        ]
+        for method, path in targets:
+            for headers in ({}, {"Authorization": "Bearer wrong-token"}, {"X-API-Key": TOKEN}):
+                status, response_headers, body = call(port, method, path, headers=headers, body=b'{"action":"status"}' if method == "POST" else None)
+                assert status == 401, (method, path, headers)
+                assert response_headers["www-authenticate"].startswith("Bearer")
+                if method != "HEAD":
+                    assert body == {"ok": False, "error": "Unauthorized"}
+                else:
+                    assert body is None
+        # None of those unauthenticated requests reached the executor.
+        assert calls == []
+
+
+def test_authenticated_unknown_routes_and_verbs_are_404_or_405():
+    with running_bridge() as (port, calls):
+        status, _, payload = call(port, "GET", "/nope", token=TOKEN)
+        assert status == 404 and payload == {"ok": False, "error": "Not found"}
+        status, _, payload = call(port, "POST", "/nope", token=TOKEN, body={"action": "status"})
+        assert status == 404 and payload == {"ok": False, "error": "Not found"}
+
+        status, headers, payload = call(port, "GET", "/action", token=TOKEN)
+        assert status == 405 and headers["allow"] == "POST"
+        assert payload == {"ok": False, "error": "Method not allowed"}
+        status, headers, payload = call(port, "GET", "/", token=TOKEN)
+        assert status == 405 and headers["allow"] == "POST"
+
+        for method in ("PUT", "PATCH", "DELETE", "OPTIONS"):
+            status, headers, payload = call(port, method, "/action", token=TOKEN, body=b"{}" if method in ("PUT", "PATCH") else None)
+            assert status == 405, method
+            assert headers["allow"] == "GET, POST"
+            assert payload == {"ok": False, "error": "Method not allowed"}
+
+        status, headers, payload = call(port, "HEAD", "/health", token=TOKEN)
+        assert status == 405 and payload is None
+        assert calls == []
+
+
+def test_the_token_is_never_written_to_the_bridge_logs(caplog):
+    with running_bridge() as (port, _calls):
+        with caplog.at_level(logging.INFO, logger="jarvis_pc_bridge"):
+            status, _, _ = call(port, "GET", "/health", token=TOKEN)
+            assert status == 200
+            status, _, _ = call(port, "GET", "/health", token="wrong-token-value")
+            assert status == 401
+            status, _, _ = call(port, "POST", "/action", token=TOKEN, body={"action": "status"})
+            assert status == 200
+    text = "\n".join(record.getMessage() for record in caplog.records)
+    assert "GET /health" in text and "POST /action" in text
+    assert TOKEN not in text
+    assert "wrong-token-value" not in text
+    assert "Authorization" not in text
+
+
+# --------------------------------------------------------------------------- HTTP: POST routes
+def test_post_route_aliases_execute_one_action():
+    with running_bridge() as (port, calls):
+        for index, path in enumerate(("/", "/action", "/run", "/command", "/action/", "/action?x=1")):
+            status, headers, payload = call(
+                port, "POST", path, token=TOKEN, body={"action": "open_app", "target": "Google Chrome", "text": ""},
+            )
+            assert status == 200, path
+            assert headers["cache-control"] == "no-store" and headers["x-content-type-options"] == "nosniff"
+            assert payload == {"ok": True, "action": "open_app", "message": "Done."}
+        assert calls == [{"action": "open_app", "target": "Google Chrome", "text": ""}] * 6
+
+
+def test_post_passes_the_json_object_to_the_executor_untouched():
+    with running_bridge() as (port, calls):
+        original = {"action": "type_text", "target": "", "text": "héllo \u2603", "extra": {"nested": [1, 2]}}
+        status, _, _ = call(port, "POST", "/action", token=TOKEN, body=original)
+        assert status == 200
+        assert calls == [original]
+
+
+def test_post_rejects_missing_empty_malformed_and_oversized_bodies():
+    with running_bridge() as (port, calls):
+        # No Content-Length at all -> 411.
+        status, _, body = raw_request(
+            port,
+            f"POST /action HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {TOKEN}\r\nConnection: close\r\n\r\n".encode(),
+        )
+        assert status == 411 and json.loads(body)["ok"] is False
+
+        # Empty body -> 400.
+        status, _, payload = call(port, "POST", "/action", token=TOKEN, body=b"")
+        assert status == 400 and "empty" in payload["error"].lower()
+
+        # Malformed Content-Length -> 400.
+        status, _, body = raw_request(
+            port,
+            f"POST /action HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {TOKEN}\r\nContent-Length: nope\r\nConnection: close\r\n\r\n".encode(),
+        )
+        assert status == 400 and "Content-Length" in json.loads(body)["error"]
+
+        # Invalid JSON / non-UTF-8 / non-object JSON -> 400.
+        for raw in (b"{not json", b"\xff\xfe", b"[]", b'"status"', b"123", b"null"):
+            status, _, payload = call(port, "POST", "/action", token=TOKEN, body=raw, headers={"Content-Type": "application/json"})
+            assert status == 400, raw
+            assert payload["ok"] is False and payload["error"]
+
+        # Body larger than 32 KB -> 413, without reading or executing it.
+        status, headers, body = raw_request(
+            port,
+            (
+                f"POST /action HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {TOKEN}\r\n"
+                f"Content-Type: application/json\r\nContent-Length: {bridge.MAX_BODY_BYTES + 1}\r\nConnection: close\r\n\r\n"
+            ).encode(),
+        )
+        assert status == 413 and "too large" in json.loads(body)["error"].lower()
+        assert calls == []
+
+
+def test_post_maps_bridge_errors_to_json_with_status():
+    def executor(payload):
+        action = payload.get("action")
+        if action == "open_app":
+            raise bridge.BridgeError("That application is not on the laptop bridge allowlist.", 400)
+        if action == "open_url":
+            raise bridge.BridgeError("Windows could not open the default browser (OSError).", 500)
+        if action == "media":
+            return {"ok": False, "error": "Volume is locked.", "message": "Volume is locked."}
+        if action == "type_text":
+            raise RuntimeError("secret internal detail that must not leak")
+        return "plain string result"
+
+    with running_bridge(executor=executor) as (port, _calls):
+        status, _, payload = call(port, "POST", "/action", token=TOKEN, body={"action": "open_app", "target": "evil"})
+        assert status == 400
+        assert payload == {
+            "ok": False, "error": "That application is not on the laptop bridge allowlist.",
+            "message": "That application is not on the laptop bridge allowlist.",
+        }
+
+        status, _, payload = call(port, "POST", "/action", token=TOKEN, body={"action": "open_url", "target": "https://example.com"})
+        assert status == 500 and payload["ok"] is False and "OSError" in payload["error"]
+
+        status, _, payload = call(port, "POST", "/action", token=TOKEN, body={"action": "media", "target": "mute"})
+        assert status == 400 and payload["error"] == "Volume is locked."
+
+        status, _, payload = call(port, "POST", "/action", token=TOKEN, body={"action": "type_text", "text": "hi"})
+        assert status == 500 and payload["ok"] is False
+        assert "secret internal detail" not in json.dumps(payload)
+        assert payload["message"] == "The laptop bridge failed to carry out that action."
+
+        status, _, payload = call(port, "POST", "/action", token=TOKEN, body={"action": "status"})
+        assert status == 200 and payload == {"ok": True, "message": "plain string result"}
+
+
+def test_end_to_end_action_validation_and_dispatch_over_http(monkeypatch):
+    recorded = []
+
+    def fake_launch(app):
+        recorded.append(("launch", app))
+
+    def fake_type(text):
+        recorded.append(("type", text))
+
+    monkeypatch.setattr(bridge, "_launch_app", fake_launch)
+    monkeypatch.setattr(bridge, "_type_text", fake_type)
+    monkeypatch.setattr(bridge, "_lock_workstation", lambda: recorded.append(("lock",)))
+    monkeypatch.setattr(bridge, "collect_system_status", lambda: {"platform": "win32", "local_time": "2026-12-30T21:30:00+05:00"})
+    monkeypatch.setattr(bridge, "format_status_message", lambda status: "local time 9:30 PM.")
+
+    with running_bridge(executor=bridge.execute_command) as (port, _calls):
+        status, _, payload = call(port, "POST", "/action", token=TOKEN, body={"action": "open_app", "target": "Notepad"})
+        assert status == 200 and payload == {"ok": True, "action": "open_app", "message": "Opened Notepad."}
+        status, _, payload = call(port, "POST", "/action", token=TOKEN, body={"action": "type_text", "text": "hello sir"})
+        assert status == 200 and payload == {"ok": True, "action": "type_text", "message": "Typed the text."}
+        status, _, payload = call(port, "POST", "/action", token=TOKEN, body={"action": "lock_pc"})
+        assert status == 200 and payload == {"ok": True, "action": "lock", "message": "Locked the laptop."}
+        status, _, payload = call(port, "POST", "/action", token=TOKEN, body={"action": "system_status"})
+        assert status == 200 and payload["message"] == "local time 9:30 PM." and payload["system"]["platform"] == "win32"
+        status, _, payload = call(port, "POST", "/action", token=TOKEN, body={"action": "status"})
+        assert status == 200 and payload["message"] == "Bridge is online and ready."
+
+        # Rejections happen inside the bridge and never reach the OS helpers.
+        for body in (
+            {"action": "run_command", "target": "whoami"},
+            {"action": "open_app", "target": "cmd.exe"},
+            {"action": "open_url", "target": "file:///C:/Windows/System32/cmd.exe"},
+            {"action": "press_keys", "target": "win+r"},
+            {"action": "media", "target": "eject"},
+            {"action": "type_text", "text": "x" * 3001},
+        ):
+            status, _, payload = call(port, "POST", "/action", token=TOKEN, body=body)
+            assert status == 400, body
+            assert payload["ok"] is False and payload["error"] and payload["message"] == payload["error"]
+    assert recorded == [("launch", "notepad"), ("type", "hello sir"), ("lock",)]

@@ -92,12 +92,33 @@ def test_normalize_pc_command():
     assert normalize_pc_command({"action": "press_keys", "target": "Control + Shift + T"})[0]["target"] == "ctrl+shift+t"
     assert normalize_pc_command({"action": "press_keys", "target": "Cmd + Space"})[0]["target"] == "win+space"
     assert normalize_pc_command({"action": "press_keys", "target": ""})[1] is not None
+    # The Run dialog shortcut is deliberately not allowed: type_text must never be paired with it.
+    assert normalize_pc_command({"action": "press_keys", "target": "win+r"})[1] is not None
+    assert normalize_pc_command({"action": "press_keys", "target": "Windows + R"})[1] is not None
+    assert normalize_pc_command({"action": "press_keys", "target": "ctrl+alt+delete"})[1] is not None
+    assert normalize_pc_command({"action": "press_keys", "target": "win+l"})[0]["target"] == "win+l"
     assert normalize_pc_command({"action": "media", "target": "play"})[0]["target"] == "play_pause"
     assert normalize_pc_command({"action": "media", "target": "volume_up"})[0]["target"] == "volume_up"
     assert normalize_pc_command({"action": "media", "target": "nonsense"})[0]["target"] == "play_pause"
     assert normalize_pc_command({"action": "status"})[0]["action"] == "status"
+    # system_status and lock take no arguments and drop any stray target/text.
+    assert normalize_pc_command({"action": "system_status", "target": "x", "text": "y"}) == (
+        {"action": "system_status", "target": "", "text": ""}, None,
+    )
+    assert normalize_pc_command({"action": "LOCK", "target": "ignored"}) == (
+        {"action": "lock", "target": "", "text": ""}, None,
+    )
     bad = normalize_pc_command({"action": "format_disk"})
     assert bad[1] is not None and bad[0]["target"] == ""
+    assert normalize_pc_command({"action": "run_command", "target": "dir"})[1] is not None
+
+
+def test_brain_key_allowlist_matches_the_pc_bridge():
+    from app.brain import PC_KEY_COMBOS
+    from pc_bridge.server import ALLOWED_KEYS
+
+    assert PC_KEY_COMBOS == ALLOWED_KEYS
+    assert "win+r" not in PC_KEY_COMBOS
 
 
 # --------------------------------------------------------------------------- speech to text
@@ -212,15 +233,17 @@ async def test_reply_pc_command_reaches_the_bridge():
             assert tool_result["ok"] is True
             return chat_response("Chrome is opening on your laptop, sir.")
         if str(request.url).startswith(BRIDGE_URL):
-            seen["key"] = request.headers.get("x-api-key")
+            seen["authorization"] = request.headers.get("authorization")
+            seen["api_key"] = request.headers.get("x-api-key")
             seen["body"] = json.loads(request.content)
             return httpx.Response(200, json={"message": "Opened chrome."})
         raise AssertionError(f"unexpected request {request.url}")
 
-    brain = make_brain(handler, pc_bridge_url=BRIDGE_URL, pc_bridge_key="bridge-secret")
+    brain = make_brain(handler, pc_bridge_url=BRIDGE_URL, pc_bridge_token="bridge-secret")
     reply = await brain.reply([], "open chrome on my laptop")
     assert reply == "Chrome is opening on your laptop, sir."
-    assert seen["key"] == "bridge-secret"
+    assert seen["authorization"] == "Bearer bridge-secret"
+    assert seen["api_key"] is None
     assert seen["body"] == {"action": "open_app", "target": "chrome", "text": ""}
 
 
@@ -454,32 +477,38 @@ async def test_weather_unknown_city_and_service_failures():
 
 
 async def test_pc_command_requires_bridge_configuration():
-    brain = make_brain(lambda request: chat_response("x"), pc_bridge_url="", pc_bridge_key="")
+    brain = make_brain(lambda request: chat_response("x"), pc_bridge_url="", pc_bridge_token="")
     result = await brain.run_tool("pc_command", {"action": "status"})
     assert result["ok"] is False
     assert result["configuration_required"] is True
     assert "bridge" in result["error"].lower()
+
+    # A URL without a token is just as unconfigured.
+    brain = make_brain(lambda request: chat_response("x"), pc_bridge_url=BRIDGE_URL, pc_bridge_token="")
+    result = await brain.run_tool("pc_command", {"action": "status"})
+    assert result["ok"] is False and result["configuration_required"] is True
 
 
 async def test_pc_command_bridge_failures():
     def unauthorized(request: httpx.Request) -> httpx.Response:
         return httpx.Response(401, json={"message": "bad key"})
 
-    brain = make_brain(unauthorized, pc_bridge_url=BRIDGE_URL, pc_bridge_key="k")
+    brain = make_brain(unauthorized, pc_bridge_url=BRIDGE_URL, pc_bridge_token="k")
     result = await brain.run_tool("pc_command", {"action": "status"})
-    assert result["ok"] is False and result["configuration_required"] is True and "secret key" in result["error"]
+    assert result["ok"] is False and result["configuration_required"] is True and "token" in result["error"]
+    assert "PC_BRIDGE_TOKEN" in result["error"]
 
     def timeout(request: httpx.Request) -> httpx.Response:
         raise httpx.ReadTimeout("slow", request=request)
 
-    brain = make_brain(timeout, pc_bridge_url=BRIDGE_URL, pc_bridge_key="k")
+    brain = make_brain(timeout, pc_bridge_url=BRIDGE_URL, pc_bridge_token="k")
     result = await brain.run_tool("pc_command", {"action": "open_app", "target": "notepad"})
     assert result["ok"] is False and result["configuration_required"] is True
 
     def server_error(request: httpx.Request) -> httpx.Response:
         return httpx.Response(500, json={"message": "kaboom"})
 
-    brain = make_brain(server_error, pc_bridge_url=BRIDGE_URL, pc_bridge_key="k")
+    brain = make_brain(server_error, pc_bridge_url=BRIDGE_URL, pc_bridge_token="k")
     result = await brain.run_tool("pc_command", {"action": "media", "target": "mute"})
     assert result["ok"] is False
     assert result.get("configuration_required") is not True
@@ -491,10 +520,63 @@ async def test_pc_command_reads_text_plain_responses():
     def plain(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, text="Bridge is online and ready.", headers={"content-type": "text/plain"})
 
-    brain = make_brain(plain, pc_bridge_url=BRIDGE_URL, pc_bridge_key="k")
+    brain = make_brain(plain, pc_bridge_url=BRIDGE_URL, pc_bridge_token="k")
     result = await brain.run_tool("pc_command", {"action": "status"})
     assert result["ok"] is True
     assert result["message"] == "Bridge is online and ready."
+
+
+async def test_pc_command_legacy_keyword_alias_still_sends_bearer_auth():
+    seen = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["authorization"] = request.headers.get("authorization")
+        return httpx.Response(200, json={"ok": True, "message": "Bridge is online and ready."})
+
+    brain = make_brain(handler, pc_bridge_url=BRIDGE_URL, pc_bridge_key="legacy-k")
+    result = await brain.run_tool("pc_command", {"action": "status"})
+    assert result["ok"] is True
+    assert seen["authorization"] == "Bearer legacy-k"
+
+
+async def test_pc_command_sends_system_status_and_lock_without_arguments():
+    seen = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(json.loads(request.content))
+        if seen[-1]["action"] == "system_status":
+            return httpx.Response(200, json={
+                "ok": True, "action": "system_status",
+                "message": "Battery 82% (plugged in); CPU 7%; RAM 60% used; local time 9:30 PM.",
+                "system": {"battery": {"percent": 82, "plugged_in": True}, "cpu_percent": 7, "memory": {"percent_used": 60}},
+            })
+        return httpx.Response(200, json={"ok": True, "action": "lock", "message": "Locked the laptop."})
+
+    brain = make_brain(handler, pc_bridge_url=BRIDGE_URL, pc_bridge_token="k")
+    status = await brain.run_tool("pc_command", {"action": "system_status", "target": "stray", "text": "stray"})
+    assert status["ok"] is True
+    assert status["message"].startswith("Battery 82%")
+    assert status["result"]["system"]["cpu_percent"] == 7
+    locked = await brain.run_tool("pc_command", {"action": "lock"})
+    assert locked["ok"] is True and locked["message"] == "Locked the laptop."
+    assert seen == [
+        {"action": "system_status", "target": "", "text": ""},
+        {"action": "lock", "target": "", "text": ""},
+    ]
+
+
+async def test_pc_command_rejects_disallowed_keys_before_contacting_the_bridge():
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        return httpx.Response(200, json={"ok": True})
+
+    brain = make_brain(handler, pc_bridge_url=BRIDGE_URL, pc_bridge_token="k")
+    result = await brain.run_tool("pc_command", {"action": "press_keys", "target": "win+r"})
+    assert result["ok"] is False and "not allowed" in result["error"]
+    assert result["configuration_required"] is False
+    assert calls == []
 
 
 def test_system_prompt_is_tuned_for_short_spoken_phone_replies():

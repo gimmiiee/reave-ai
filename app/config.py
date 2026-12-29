@@ -99,7 +99,7 @@ class Settings:
 
     # --- Optional: Local PC Bridge on the user's Windows laptop ---
     pc_bridge_url: str = ""
-    pc_bridge_key: str = field(default="", repr=False)
+    pc_bridge_token: str = field(default="", repr=False)
 
     # --- HTTP trigger API ---
     trigger_secret: str = field(default="", repr=False)
@@ -127,6 +127,11 @@ class Settings:
 
     # ------------------------------------------------------------------ derived
     @property
+    def pc_bridge_key(self) -> str:
+        """Backward-compatible alias for pc_bridge_token (the older PC_BRIDGE_KEY name)."""
+        return self.pc_bridge_token
+
+    @property
     def account_id_uri(self) -> str:
         return f"sip:{self.sip_username}@{self.sip_domain}"
 
@@ -144,7 +149,7 @@ class Settings:
 
     def describe(self) -> str:
         """A secret-free summary suitable for logs."""
-        bridge = "configured" if (self.pc_bridge_url and self.pc_bridge_key) else "not configured"
+        bridge = "configured" if (self.pc_bridge_url and self.pc_bridge_token) else "not configured"
         return (
             f"account={self.account_id_uri} transport={self.sip_transport}:{self.sip_effective_port} "
             f"registrar={self.registrar_uri} target={self.user_sip_uri} reminder_target={self.target_sip_uri} "
@@ -198,7 +203,8 @@ class Settings:
             fish_model=_env(env, "FISH_MODEL", "s3-pro-free") or "s3-pro-free",
             fish_format=(_env(env, "FISH_FORMAT", "wav") or "wav").lower(),
             pc_bridge_url=_env(env, "PC_BRIDGE_URL").rstrip("/"),
-            pc_bridge_key=_env(env, "PC_BRIDGE_KEY"),
+            # PC_BRIDGE_TOKEN is preferred; PC_BRIDGE_KEY is accepted as an older alias.
+            pc_bridge_token=_env(env, "PC_BRIDGE_TOKEN") or _env(env, "PC_BRIDGE_KEY"),
             trigger_secret=trigger_secret,
             http_host=_env(env, "HTTP_HOST", "0.0.0.0") or "0.0.0.0",
             http_port=_number(env, "HTTP_PORT", 8080, int, 1, 65535),
