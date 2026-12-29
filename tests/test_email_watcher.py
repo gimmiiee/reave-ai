@@ -40,6 +40,8 @@ def _isolated_email_env(tmp_path, monkeypatch):
     monkeypatch.setenv("MEMORY_DB_PATH", str(tmp_path / "memory.db"))
     monkeypatch.setenv("GROQ_API_KEY", "gsk_test")
     monkeypatch.setenv("GROQ_CHAT_MODEL", "openai/gpt-oss-20b")
+    monkeypatch.delenv("GROQ_EMAIL_API_KEY", raising=False)
+    monkeypatch.delenv("GROQ_EMAIL_MODEL", raising=False)
     monkeypatch.delenv("EMAIL_ACCOUNTS_JSON", raising=False)
     FakeIMAP.inboxes = {}
     FakeIMAP.instances = []
@@ -426,6 +428,54 @@ def test_triage_email_sends_email_context_to_groq_and_parses_answer():
         assert part in user["content"]
 
 
+def test_triage_email_prefers_separate_email_credentials_and_falls_back_to_main_groq(monkeypatch):
+    item = sample_item()
+
+    # Separate email key and model are used for triage when both are set.
+    monkeypatch.setenv("GROQ_EMAIL_API_KEY", "gsk_email")
+    monkeypatch.setenv("GROQ_EMAIL_MODEL", "openai/gpt-oss-120b")
+    client = FakeGroq(triage_json(True, "Ali asked if you are free for dinner tonight."))
+    assert triage_email(item, client=client)["ok"] is True
+    assert client.calls[0]["headers"]["Authorization"] == "Bearer gsk_email"
+    assert client.calls[0]["json"]["model"] == "openai/gpt-oss-120b"
+
+    # Each setting falls back independently to the main Groq key/model.
+    monkeypatch.delenv("GROQ_EMAIL_MODEL")
+    monkeypatch.setenv("GROQ_CHAT_MODEL", "openai/gpt-oss-120b")
+    key_only = FakeGroq(triage_json(True, "Ali asked if you are free for dinner tonight."))
+    assert triage_email(item, client=key_only)["ok"] is True
+    assert key_only.calls[0]["headers"]["Authorization"] == "Bearer gsk_email"
+    assert key_only.calls[0]["json"]["model"] == "openai/gpt-oss-120b"
+
+    monkeypatch.delenv("GROQ_EMAIL_API_KEY")
+    monkeypatch.setenv("GROQ_CHAT_MODEL", "openai/gpt-oss-120b")
+    model_only = FakeGroq(triage_json(True, "Ali asked if you are free for dinner tonight."))
+    assert triage_email(item, client=model_only)["ok"] is True
+    assert model_only.calls[0]["headers"]["Authorization"] == "Bearer gsk_test"
+    assert model_only.calls[0]["json"]["model"] == "openai/gpt-oss-120b"
+
+    # With neither email variable set, triage uses the main Groq settings.
+    monkeypatch.setenv("GROQ_CHAT_MODEL", "openai/gpt-oss-20b")
+    fallback = FakeGroq(triage_json(True, "Ali asked if you are free for dinner tonight."))
+    assert triage_email(item, client=fallback)["ok"] is True
+    assert fallback.calls[0]["headers"]["Authorization"] == "Bearer gsk_test"
+    assert fallback.calls[0]["json"]["model"] == "openai/gpt-oss-20b"
+
+    # Explicit api_key/model arguments still win over both environment settings.
+    monkeypatch.setenv("GROQ_EMAIL_API_KEY", "gsk_email")
+    monkeypatch.setenv("GROQ_EMAIL_MODEL", "openai/gpt-oss-120b")
+    explicit = FakeGroq(triage_json(True, "Ali asked if you are free for dinner tonight."), triage_json(True, "Short."))
+    assert triage_email(item, client=explicit, api_key="gsk_explicit", model="openai/explicit-model")["ok"] is True
+    assert explicit.calls[0]["headers"]["Authorization"] == "Bearer gsk_explicit"
+    assert explicit.calls[0]["json"]["model"] == "openai/explicit-model"
+
+    # triage_and_record passes those explicit credentials through too.
+    recorded = triage_and_record(item, client=explicit, api_key="gsk_explicit", model="openai/explicit-model")
+    assert recorded["important"] is True and recorded["fresh"] is True and recorded["failed"] is False
+    assert explicit.calls[1]["headers"]["Authorization"] == "Bearer gsk_explicit"
+    assert explicit.calls[1]["json"]["model"] == "openai/explicit-model"
+
+
 def test_triage_email_parses_noisy_output_and_string_booleans():
     item = sample_item()
     noisy = 'Here you go: {"important": "yes", "summary": "**Ali** wants to book dinner at eight tonight. https://x.test/a"}'
@@ -495,6 +545,24 @@ def test_triage_and_record_stores_result_and_reuses_it_without_asking_groq_again
 
 
 # --------------------------------------------------------------------------- check_emails
+def test_check_emails_text_uses_separate_email_credentials_from_env(monkeypatch):
+    work = make_account("Work")
+    inbox(work, email_raw(message_id="<w1@example.com>"))
+    _use_fake_imap(monkeypatch)
+    monkeypatch.setenv("GROQ_EMAIL_API_KEY", "gsk_email")
+    monkeypatch.setenv("GROQ_EMAIL_MODEL", "openai/gpt-oss-120b")
+    client = FakeGroq(triage_json(True, "Ali asked if you are free for dinner tonight."))
+
+    # check_emails has no Settings object, so it reads the separate email variables itself.
+    text = check_emails_text("Work", accounts=[work], now=NOW, client=client)
+    assert text.startswith("1 important unread email in the Work mailbox: 1. From Ali Khan")
+    assert client.calls[0]["headers"]["Authorization"] == "Bearer gsk_email"
+    assert client.calls[0]["json"]["model"] == "openai/gpt-oss-120b"
+
+    # Once stored, the same email is answered without calling Groq again.
+    assert check_emails_text("Work", accounts=[work], now=NOW, client=FakeGroq()) == text
+
+
 def test_check_emails_text_reports_important_messages_and_ignores_noise():
     work = make_account("Work")
     personal = make_account("Personal")
@@ -791,6 +859,26 @@ async def test_tick_announces_important_email_with_llm_opener_and_pins_context(m
     # The next tick finds the email already seen: no second triage and no second call.
     assert await watcher.tick() is None
     assert len(sip.calls) == 1 and len(brain.calls) == 1 and len(groq.calls) == 1
+
+
+async def test_tick_triages_with_separate_email_credentials_from_settings(monkeypatch):
+    work = make_account("Work")
+    inbox(work, email_raw(message_id="<w1@example.com>"))
+    _use_fake_imap(monkeypatch)
+    groq = FakeGroq(triage_json(True, "Ali asked if you are free for dinner tonight."))
+    watcher, sip, brain, _ = make_watcher(
+        accounts=[work],
+        triage_client=groq,
+        GROQ_EMAIL_API_KEY="gsk_email",
+        GROQ_EMAIL_MODEL="openai/gpt-120b",
+    )
+
+    assert (await watcher.tick()).message_id == "<w1@example.com>"
+    assert len(groq.calls) == 1
+    assert groq.calls[0]["headers"]["Authorization"] == "Bearer gsk_email"
+    assert groq.calls[0]["json"]["model"] == "openai/gpt-120b"
+    assert len(sip.calls) == 1 and len(brain.calls) == 1
+    assert memory.get_seen_email("<w1@example.com>")["important"] is True
 
 
 async def test_tick_records_noise_as_seen_and_never_calls_for_it(monkeypatch):

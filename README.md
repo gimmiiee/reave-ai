@@ -31,6 +31,7 @@ The agent talks SIP over **TLS on port 5061** (`SIP_REGISTRAR_URI=sip:sip.linpho
 | Service | Where | Variable |
 | --- | --- | --- |
 | Groq (STT + chat) | https://console.groq.com/keys | `GROQ_API_KEY` |
+| Groq (optional, email triage) | https://console.groq.com/keys | `GROQ_EMAIL_API_KEY` |
 | Fish Audio (TTS) | https://fish.audio/go-api | `FISH_API_KEY` |
 
 `FISH_VOICE_ID=88b183bfbdda44a09ad4474712b967f4` and `FISH_MODEL=s3-pro-free` are pre-filled in `.env.example`.
@@ -71,6 +72,10 @@ GOOGLE_CALENDAR_CREDENTIALS_JSON=/path/inside/container/to/service-account.json
 
 # Email monitoring, triage and sending. Leave unset to disable the email tools and calls.
 EMAIL_ACCOUNTS_JSON=[{"name":"Work","imap_host":"imap.example.com","smtp_host":"smtp.example.com","user":"you@example.com","pass":"app-password"}]
+
+# Separate Groq key/model for email triage only. Both fall back to GROQ_API_KEY / GROQ_CHAT_MODEL.
+GROQ_EMAIL_API_KEY=gsk_...
+GROQ_EMAIL_MODEL=openai/gpt-oss-20b
 ```
 
 ### Google Calendar (optional)
@@ -187,7 +192,7 @@ History keeps the last `MAX_HISTORY_MESSAGES` (12) messages per call. The only t
 
 ### Groq rate limits
 
-Every Groq request (speech recognition, chat and the reminder or email opener) goes through one wrapper that retries a 429 rate limit up to twice, waiting 2.0 seconds and then 3.5 seconds so Groq's per-minute window can clear (server errors and network blips get a single shorter 0.8 second pause). If the request is still rate-limited after the second retry, it gives up politely: a chat turn speaks the short apology, and a reminder or email call falls back to its plain opener. To stay under Groq's free-tier tokens-per-minute limit, the prompt also keeps recent history lean: only the last `MAX_HISTORY_MESSAGES` (12, down from 16) messages of the call are sent on each turn. Background email triage calls Groq directly without the retry. If that request fails or the answer is unreadable (for example a 429), nothing is recorded for that email: it stays unseen, the watcher skips the rest of that poll and retries on its next 5-minute pass, so an important email is never lost to a transient rate limit. During a live call, `check_emails` also limits itself to at most 3 new emails triaged with a 0.8 second pause between requests, leaving the rest unseen for the background watcher, so it does not compete with the voice conversation for the same per-minute quota.
+Every Groq request (speech recognition, chat and the reminder or email opener) goes through one wrapper that retries a 429 rate limit up to twice, waiting 2.0 seconds and then 3.5 seconds so Groq's per-minute window can clear (server errors and network blips get a single shorter 0.8 second pause). If the request is still rate-limited after the second retry, it gives up politely: a chat turn speaks the short apology, and a reminder or email call falls back to its plain opener. To stay under Groq's free-tier tokens-per-minute limit, the prompt also keeps recent history lean: only the last `MAX_HISTORY_MESSAGES` (12, down from 16) messages of the call are sent on each turn. Email triage (the background watcher and `check_emails`) authenticates with `GROQ_EMAIL_API_KEY` and `GROQ_EMAIL_MODEL` when set, falling back to `GROQ_API_KEY` and `GROQ_CHAT_MODEL`; giving triage its own key keeps background email checks on a separate Groq quota from live calls. Background email triage calls Groq directly without the retry. If that request fails or the answer is unreadable (for example a 429), nothing is recorded for that email: it stays unseen, the watcher skips the rest of that poll and retries on its next 5-minute pass, so an important email is never lost to a transient rate limit. During a live call, `check_emails` also limits itself to at most 3 new emails triaged with a 0.8 second pause between requests, leaving the rest unseen for the background watcher, so it does not compete with the voice conversation for the same per-minute quota.
 
 ## 7. Proactive reminders
 
@@ -239,7 +244,7 @@ EMAIL_ACCOUNTS_JSON=[{"name":"Work","imap_host":"imap.example.com","imap_port":9
 
 ### Background watcher
 
-Every 5 minutes the watcher checks each configured mailbox and triages new mail with Groq (`GROQ_CHAT_MODEL`, default `openai/gpt-oss-20b`):
+Every 5 minutes the watcher checks each configured mailbox and triages new mail with Groq (`GROQ_EMAIL_MODEL`, falling back to `GROQ_CHAT_MODEL`; default `openai/gpt-oss-20b`), using `GROQ_EMAIL_API_KEY` if set or else `GROQ_API_KEY`:
 
 - Only **unread** (`UNSEEN`) messages from the last 24 hours are considered, newest first, fetched read-only with `BODY.PEEK[]` so checking mail never marks it read in your mail app. Up to 25 messages per mailbox are inspected and each body is trimmed to about 400 characters of plain text.
 - Groq decides whether each email is `important` and writes a one-sentence spoken summary. Promotions, newsletters and automated noise are marked not important.
@@ -269,7 +274,7 @@ The system prompt ends with a `CONFIGURED MAILBOXES` section built from `EMAIL_A
 | --- | --- | --- |
 | `EMAIL_ACCOUNTS_JSON` | unset | JSON list of mailboxes (`name`, `imap_host`, `imap_port`, `smtp_host`, `smtp_port`, `user`, `pass`). Optional; unset disables email tools and calls |
 
-Email triage and the email opener use `GROQ_API_KEY`; announcement calls ring the same `TARGET_SIP_URI` as reminders.
+Email triage (both the background watcher and `check_emails`) uses `GROQ_EMAIL_API_KEY` and `GROQ_EMAIL_MODEL` when set, falling back to `GROQ_API_KEY` and `GROQ_CHAT_MODEL`; the email opener still uses `GROQ_API_KEY` / `GROQ_CHAT_MODEL`. A separate email key keeps background triage from competing with live SIP calls for the same Groq rate limit. Announcement calls ring the same `TARGET_SIP_URI` as reminders.
 
 ---
 
@@ -287,6 +292,8 @@ Email triage and the email opener use `GROQ_API_KEY`; announcement calls ring th
 | `GROQ_API_KEY` | - | Required |
 | `GROQ_CHAT_MODEL` | `openai/gpt-oss-20b` | |
 | `GROQ_STT_MODEL` | `whisper-large-v3-turbo` | |
+| `GROQ_EMAIL_API_KEY` | unset (falls back to `GROQ_API_KEY`) | Optional; separate Groq key for email triage only |
+| `GROQ_EMAIL_MODEL` | unset (falls back to `GROQ_CHAT_MODEL`) | Optional; Groq model for email triage only |
 | `STT_LANGUAGE` | `en` | |
 | `FISH_API_KEY` | - | Required |
 | `FISH_VOICE_ID` | `88b183bfbdda44a09ad4474712b967f4` | |
@@ -342,7 +349,7 @@ docker compose down && docker volume rm sip-agent_jarvis-data && docker compose 
 | `Only 0 of 3 startup phrases are cached` warning | Fish Audio key/quota problem; calls still work, but without the instant greeting and "Yes, sir." / "One moment, sir." fillers |
 | Calls drop after ~30 minutes | `MAX_CALL_MINUTES` limit (by design) |
 | A reminder call did not arrive | Reminders are only dialled while SIP is registered and no other call is active (it stays pending and retries every 30 s). Check the logs for "reminder" warnings and confirm `TARGET_SIP_URI` |
-| An email announcement call did not arrive, or `check_emails` says email is not set up | Confirm `EMAIL_ACCOUNTS_JSON` is valid JSON with complete mailbox entries (the startup log lists the active mailboxes, and bad entries are skipped with a warning). Calls are only placed while SIP is registered, no other call is active and 10 minutes have passed since the last announcement; only unread mail from the last 24 hours is triaged. Check the logs for "Email watcher" / "Email check failed" lines |
+| An email announcement call did not arrive, or `check_emails` says email is not set up | Confirm `EMAIL_ACCOUNTS_JSON` is valid JSON with complete mailbox entries (the startup log lists the active mailboxes, and bad entries are skipped with a warning). Calls are only placed while SIP is registered, no other call is active and 10 minutes have passed since the last announcement; only unread mail from the last 24 hours is triaged. If calls work but email triage fails, check `GROQ_EMAIL_API_KEY` (or `GROQ_API_KEY`) and its Groq rate limit. Check the logs for "Email watcher" / "Email check failed" lines |
 | Inbound call from Linphone does not arrive | Registration is over TLS with connection reuse, so it normally works behind NAT; if your server's network blocks it, place the call from JARVIS side via `POST /call` or set `SIP_TRANSPORT=tcp` |
 
 ## Development and self-checks

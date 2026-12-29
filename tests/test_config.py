@@ -19,6 +19,9 @@ def test_settings_from_env_defaults():
     assert settings.fish_model == "s3-pro-free"
     assert settings.groq_chat_model == "openai/gpt-oss-20b"
     assert settings.groq_stt_model == "whisper-large-v3-turbo"
+    # Without separate email credentials, triage falls back to the main Groq key and model.
+    assert settings.groq_email_api_key == "gsk_test"
+    assert settings.groq_email_model == "openai/gpt-oss-20b"
     assert settings.http_port == 8080
     assert settings.vad_silence_ms == 750
     assert settings.barge_in is True
@@ -38,6 +41,43 @@ def test_missing_required_variable_is_reported(name):
     with pytest.raises(ConfigError) as info:
         Settings.from_env(data)
     assert name in str(info.value)
+
+
+def test_email_triage_groq_credentials_can_be_separate_or_fall_back():
+    # Unset or blank email variables fall back to the main Groq credentials.
+    for blank in ({}, {"GROQ_EMAIL_API_KEY": "", "GROQ_EMAIL_MODEL": ""}):
+        fallback = make_settings(**blank)
+        assert fallback.groq_email_api_key == fallback.groq_api_key == "gsk_test"
+        assert fallback.groq_email_model == fallback.groq_chat_model == "openai/gpt-oss-20b"
+
+    # A custom main chat model is inherited by triage when no email model is given.
+    custom_chat = make_settings(GROQ_CHAT_MODEL="openai/gpt-oss-120b")
+    assert custom_chat.groq_email_model == "openai/gpt-oss-120b"
+
+    # Setting only the email key keeps the main model as the triage fallback.
+    key_only = make_settings(GROQ_EMAIL_API_KEY="gsk_email")
+    assert key_only.groq_api_key == "gsk_test"
+    assert key_only.groq_email_api_key == "gsk_email"
+    assert key_only.groq_email_model == "openai/gpt-oss-20b"
+
+    # Separate credentials leave the main Groq settings untouched and stay out of logs/repr.
+    separate = make_settings(GROQ_EMAIL_API_KEY="gsk_email", GROQ_EMAIL_MODEL="openai/gpt-oss-120b")
+    assert separate.groq_api_key == "gsk_test"
+    assert separate.groq_chat_model == "openai/gpt-oss-20b"
+    assert separate.groq_email_api_key == "gsk_email"
+    assert separate.groq_email_model == "openai/gpt-oss-120b"
+    assert "gsk_email" not in separate.describe()
+    assert "gsk_email" not in repr(separate)
+
+
+def test_email_triage_key_is_optional_but_does_not_replace_the_main_groq_key():
+    data = env(GROQ_EMAIL_API_KEY="gsk_email")
+    data.pop("GROQ_API_KEY")
+    with pytest.raises(ConfigError) as info:
+        Settings.from_env(data)
+    message = str(info.value)
+    assert "GROQ_API_KEY" in message
+    assert "GROQ_EMAIL_API_KEY" not in message
 
 
 def test_user_uri_shorthand_gets_domain():

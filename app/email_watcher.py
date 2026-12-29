@@ -460,6 +460,26 @@ def parse_triage(text: Any, item: FetchedEmail) -> dict:
     return {"important": important, "summary": summary}
 
 
+def email_triage_credentials(settings: Any = None) -> tuple[str, str]:
+    """Return (api_key, model) for the email triage classifier.
+
+    Prefers GROQ_EMAIL_API_KEY / GROQ_EMAIL_MODEL (or the matching Settings fields) and falls back
+    to GROQ_API_KEY / GROQ_CHAT_MODEL, so background triage can use its own Groq quota without
+    competing with live SIP calls.
+    """
+    if settings is not None:
+        key = str(getattr(settings, "groq_email_api_key", "") or "").strip() or str(
+            getattr(settings, "groq_api_key", "") or ""
+        ).strip()
+        chat_model = str(getattr(settings, "groq_email_model", "") or "").strip() or str(
+            getattr(settings, "groq_chat_model", "") or ""
+        ).strip()
+    else:
+        key = os.environ.get("GROQ_EMAIL_API_KEY", "").strip() or os.environ.get("GROQ_API_KEY", "").strip()
+        chat_model = os.environ.get("GROQ_EMAIL_MODEL", "").strip() or os.environ.get("GROQ_CHAT_MODEL", "").strip()
+    return key, chat_model or DEFAULT_EMAIL_MODEL
+
+
 def triage_email(
     item: FetchedEmail,
     *,
@@ -475,14 +495,16 @@ def triage_email(
     of recording a transient failure as "not important".
 
     `client` is anything with a synchronous `post(url, headers=..., json=...) -> response` method
-    (httpx.Client in production, a fake in tests).
+    (httpx.Client in production, a fake in tests). Explicit `api_key` / `model` arguments win;
+    otherwise GROQ_EMAIL_API_KEY / GROQ_EMAIL_MODEL are used, falling back to the main Groq settings.
     """
     fallback = {"important": False, "summary": "", "ok": False}
-    key = (api_key if api_key is not None else os.environ.get("GROQ_API_KEY", "")).strip()
+    env_key, env_model = email_triage_credentials()
+    key = (api_key if api_key is not None else env_key).strip()
     if not key:
-        logger.warning("GROQ_API_KEY is not set; email triage is unavailable")
+        logger.warning("GROQ_EMAIL_API_KEY / GROQ_API_KEY is not set; email triage is unavailable")
         return fallback
-    chat_model = (model or os.environ.get("GROQ_CHAT_MODEL", "").strip() or DEFAULT_EMAIL_MODEL)
+    chat_model = (model or "").strip() or env_model
     payload = {
         "model": chat_model,
         "messages": [
@@ -528,7 +550,13 @@ def triage_email(
     return {"important": parsed["important"], "summary": parsed["summary"], "ok": True}
 
 
-def triage_and_record(item: FetchedEmail, *, client: Any = None) -> dict:
+def triage_and_record(
+    item: FetchedEmail,
+    *,
+    client: Any = None,
+    api_key: str | None = None,
+    model: str | None = None,
+) -> dict:
     """Return stored triage for an email, or triage it with Groq and record the result. Never raises.
 
     The returned dict has mailbox, sender, subject, date, message_id, important, summary plus
@@ -554,7 +582,7 @@ def triage_and_record(item: FetchedEmail, *, client: Any = None) -> dict:
     if existing is not None:
         base.update(important=existing["important"], summary=existing["summary"])
         return base
-    result = triage_email(item, client=client)
+    result = triage_email(item, client=client, api_key=api_key, model=model)
     base["fresh"] = True
     if not result.get("ok", True):
         base["failed"] = True
@@ -869,6 +897,7 @@ class EmailWatcher:
             return None
         if self._in_cooldown(now):
             return None
+        triage_key, triage_model = email_triage_credentials(self._settings)
 
         # Check mailboxes in order; stop as soon as one important email earns the call. Every email
         # we look at is recorded as seen (with its triage result) so it is never announced or
@@ -892,7 +921,13 @@ class EmailWatcher:
                 if seen:
                     continue
                 try:
-                    result = await asyncio.to_thread(triage_and_record, item, client=self._triage_client)
+                    result = await asyncio.to_thread(
+                        triage_and_record,
+                        item,
+                        client=self._triage_client,
+                        api_key=triage_key,
+                        model=triage_model,
+                    )
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
