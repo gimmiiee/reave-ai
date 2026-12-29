@@ -810,7 +810,12 @@ def test_system_prompt_has_email_rules_and_send_confirmation():
     assert '"any important emails?"' in prompt and '"did anyone email me?"' in prompt
     assert "Pass mailbox_name only when the caller names a specific mailbox" in prompt
     assert "never read out raw tool output, email addresses or long subjects" in prompt
-    assert "If the tool says email is not set up, say so plainly." in prompt
+    assert "If the tool says email is not set up or that some new emails have not been checked yet, say so plainly." in prompt
+    # Mailbox names and addresses come from CONFIGURED MAILBOXES, so the model resolves "my Gmail" itself.
+    assert 'map phrases like "my Gmail" or "my Support mail" straight to the matching mailbox name' in prompt
+    assert "without asking the caller for their address" in prompt
+    assert "The configured mailboxes and their addresses are listed under CONFIGURED MAILBOXES" in prompt
+    assert "use those names and addresses instead of asking the caller for them" in prompt
     # Sending mail: verbal confirmation of every detail before any send.
     assert "CONFIRM FIRST" in prompt
     assert "always repeat back verbally the sender mailbox, the recipient's email address, the subject" in prompt
@@ -1008,3 +1013,58 @@ async def test_reply_can_call_send_email_and_speaks_the_tool_result(monkeypatch)
     tool_messages = [m for m in requests[1]["messages"] if m["role"] == "tool"]
     assert len(tool_messages) == 1
     assert tool_messages[0]["content"] == "Sent the reply to ali@example.com from the Work mailbox: Re: Dinner tonight?."
+
+
+# --------------------------------------------------------------------------- configured mailboxes in the system prompt
+async def test_system_prompt_lists_configured_mailboxes_without_passwords(monkeypatch):
+    seen: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(json.loads(request.content))
+        return chat_response("Very well, sir.")
+
+    monkeypatch.setenv("EMAIL_ACCOUNTS_JSON", json.dumps([
+        {"name": "Gmail", "imap_host": "imap.gmail.com", "user": "ghilman@gmail.com", "pass": "gmail-app-password"},
+        {"name": "Support", "imap_host": "imap.support.example", "user": "support@reave.example", "pass": "support-app-password"},
+        {"name": "Ghilman (GLIMAY)", "imap_host": "imap.glimay.example", "user": "ghilman@glimay.example", "pass": "glimay-app-password"},
+    ]))
+    brain = make_brain(handler)
+    await brain.reply([{"role": "system", "content": "CALL NOTE"}], "check my gmail")
+
+    system = seen[0]["messages"][0]["content"]
+    assert system.startswith(SYSTEM_PROMPT)
+    # The prompt text itself mentions these section names, so anchor on the real section headers
+    # (prompt parts are joined with a blank line).
+    block = system.index("\n\nCONFIGURED MAILBOXES\n")
+    # The mailbox list comes after any call note and before the current date and time.
+    assert system.index("\n\nCALL NOTE") < block < system.index("\n\nCURRENT DATE AND TIME\n")
+    for line in (
+        "- Gmail: ghilman@gmail.com",
+        "- Support: support@reave.example",
+        "- Ghilman (GLIMAY): ghilman@glimay.example",
+    ):
+        assert line in system[block:]
+    assert "never ask the caller to spell out their own address" in system[block:]
+    # Passwords and server details never reach the model.
+    for secret in ("gmail-app-password", "support-app-password", "glimay-app-password", "app-password", "imap.gmail.com"):
+        assert secret not in system
+    assert "app-password" not in json.dumps(seen[0])
+
+
+async def test_system_prompt_says_when_no_mailboxes_are_configured(monkeypatch):
+    seen: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(json.loads(request.content))
+        return chat_response("Very well, sir.")
+
+    monkeypatch.delenv("EMAIL_ACCOUNTS_JSON", raising=False)
+    brain = make_brain(handler)
+    await brain.reply([], "check my email")
+
+    system = seen[0]["messages"][0]["content"]
+    assert (
+        "\n\nCONFIGURED MAILBOXES\n"
+        "No email mailboxes are configured yet, so email is not set up. "
+        "If the caller asks about email, say so plainly.\n\n"
+    ) in system

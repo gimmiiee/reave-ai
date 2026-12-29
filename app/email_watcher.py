@@ -35,6 +35,7 @@ import os
 import re
 import smtplib
 import ssl
+import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from email.header import decode_header
@@ -172,6 +173,41 @@ def find_account(mailbox_name: str | None, accounts: list[EmailAccount]) -> Emai
         if account.name.lower() == wanted or account.user.lower() == wanted:
             return account
     return None
+
+
+# --------------------------------------------------------------------------- system prompt section
+_MAILBOX_PROMPT_CACHE: dict[str, str] = {"raw": None, "text": ""}
+
+
+def _render_mailboxes_prompt(accounts: list[EmailAccount]) -> str:
+    """The CONFIGURED MAILBOXES system-prompt section: names and addresses only, never passwords."""
+    if not accounts:
+        return (
+            "CONFIGURED MAILBOXES\n"
+            "No email mailboxes are configured yet, so email is not set up. "
+            "If the caller asks about email, say so plainly."
+        )
+    lines = [f"- {_one_line(account.name, 60)}: {_one_line(account.user, 120)}" for account in accounts]
+    return (
+        "CONFIGURED MAILBOXES\n"
+        + "\n".join(lines)
+        + '\nThese are the caller\'s own mailboxes, listed as "Name: address". When the caller says '
+        '"my Gmail", "my Support mail" or similar, match it to the right mailbox name yourself and never '
+        "ask the caller to spell out their own address. Use the mailbox name for check_emails and send_email, "
+        "and use the listed address when the caller asks to send something to themselves; do not read the "
+        "addresses aloud unless the caller asks."
+    )
+
+
+def format_mailboxes_for_prompt(accounts: list[EmailAccount] | None = None) -> str:
+    """Render the CONFIGURED MAILBOXES section from EMAIL_ACCOUNTS_JSON (cached per raw value)."""
+    if accounts is not None:
+        return _render_mailboxes_prompt(list(accounts))
+    raw = os.environ.get("EMAIL_ACCOUNTS_JSON", "")
+    if _MAILBOX_PROMPT_CACHE["raw"] != raw:
+        _MAILBOX_PROMPT_CACHE["text"] = _render_mailboxes_prompt(parse_email_accounts(raw))
+        _MAILBOX_PROMPT_CACHE["raw"] = raw
+    return _MAILBOX_PROMPT_CACHE["text"]
 
 
 # --------------------------------------------------------------------------- fetched email model
@@ -434,10 +470,14 @@ def triage_email(
 ) -> dict:
     """Ask Groq whether an email is important and for a one-sentence spoken summary. Never raises.
 
+    Returns {"important", "summary", "ok"}: "ok" is False when the request itself failed (no key,
+    network error, non-200 such as a 429, unreadable response), so callers can retry later instead
+    of recording a transient failure as "not important".
+
     `client` is anything with a synchronous `post(url, headers=..., json=...) -> response` method
     (httpx.Client in production, a fake in tests).
     """
-    fallback = {"important": False, "summary": ""}
+    fallback = {"important": False, "summary": "", "ok": False}
     key = (api_key if api_key is not None else os.environ.get("GROQ_API_KEY", "")).strip()
     if not key:
         logger.warning("GROQ_API_KEY is not set; email triage is unavailable")
@@ -481,13 +521,19 @@ def triage_email(
     choices = data.get("choices") if isinstance(data, dict) else None
     message = choices[0].get("message") if choices and isinstance(choices[0], dict) else None
     content = message.get("content") if isinstance(message, dict) else None
-    return parse_triage(content, item)
+    if not isinstance(content, str):
+        logger.warning("Email triage returned no message content")
+        return fallback
+    parsed = parse_triage(content, item)
+    return {"important": parsed["important"], "summary": parsed["summary"], "ok": True}
 
 
 def triage_and_record(item: FetchedEmail, *, client: Any = None) -> dict:
     """Return stored triage for an email, or triage it with Groq and record the result. Never raises.
 
-    The returned dict has mailbox, sender, subject, date, message_id, important and summary.
+    The returned dict has mailbox, sender, subject, date, message_id, important, summary plus
+    "fresh" (Groq was asked just now) and "failed" (that request failed; nothing was recorded, so
+    the email stays unseen and the watcher retries it on its next pass).
     """
     base = {
         "message_id": item.message_id,
@@ -497,6 +543,8 @@ def triage_and_record(item: FetchedEmail, *, client: Any = None) -> dict:
         "date": item.date,
         "important": False,
         "summary": "",
+        "fresh": False,
+        "failed": False,
     }
     try:
         existing = memory.get_seen_email(item.message_id)
@@ -507,6 +555,10 @@ def triage_and_record(item: FetchedEmail, *, client: Any = None) -> dict:
         base.update(important=existing["important"], summary=existing["summary"])
         return base
     result = triage_email(item, client=client)
+    base["fresh"] = True
+    if not result.get("ok", True):
+        base["failed"] = True
+        return base
     base.update(important=bool(result["important"]), summary=str(result["summary"] or ""))
     try:
         memory.mark_email_seen(
@@ -525,13 +577,26 @@ def triage_and_record(item: FetchedEmail, *, client: Any = None) -> dict:
 
 # --------------------------------------------------------------------------- tools (blocking helpers)
 MAX_LISTED_EMAILS = 5
+# Keep a live-call check_emails from competing with the voice conversation for Groq's per-minute
+# limit: triage at most this many new emails per call, pausing briefly between requests. Anything
+# beyond that is left unseen for the background watcher, which still triages everything.
+CHECK_EMAILS_MAX_TRIAGE = 3
+CHECK_EMAILS_TRIAGE_PAUSE_SECONDS = 0.8
 
 
 def check_emails_text(
     mailbox_name: str | None = None, *, accounts: list[EmailAccount] | None = None, now: datetime | None = None,
     client: Any = None,
 ) -> str:
-    """Answer "Any important emails?": unread mail from the last 24 h, triaged with Groq. Never raises."""
+    """Answer "Any important emails?": unread mail from the last 24 h, triaged with Groq. Never raises.
+
+    Runs during a live call, so it is deliberately gentle with Groq: at most
+    CHECK_EMAILS_MAX_TRIAGE new emails are triaged per call with a short pause between requests,
+    and the rest are left unseen for the background watcher (which triages everything). A triage
+    request that fails (for example a 429) is not recorded as "not important" either; those emails
+    stay unseen and are retried on the watcher's next pass. Already-seen emails reuse their stored
+    triage without any Groq request.
+    """
     available = parse_email_accounts() if accounts is None else list(accounts)
     if not available:
         return _EMAIL_HINT
@@ -548,6 +613,9 @@ def check_emails_text(
     important: list[dict] = []
     checked = 0
     failed: list[str] = []
+    triaged = 0  # Groq triage requests made by this check_emails call
+    pending = 0  # new emails left unseen for the background watcher (cap reached or triage failed)
+    stop_triage = False
     for account in targets:
         emails, error = _fetch_account(account, now=now)
         if error is not None:
@@ -555,15 +623,42 @@ def check_emails_text(
             continue
         checked += 1
         for item in emails:
+            try:
+                already_seen = memory.is_email_seen(item.message_id)
+            except Exception:
+                already_seen = False
+            if not already_seen:
+                if stop_triage or triaged >= CHECK_EMAILS_MAX_TRIAGE:
+                    pending += 1
+                    continue
+                if triaged:
+                    time.sleep(CHECK_EMAILS_TRIAGE_PAUSE_SECONDS)
+                triaged += 1
             result = triage_and_record(item, client=client)
+            if result.get("failed"):
+                # A 429 or an outage: ask Groq no more during this call, leave this and the rest
+                # unseen and never record a failure as "not important".
+                pending += 1
+                stop_triage = True
+                continue
             if result["important"]:
                 important.append(result)
 
     scope = f"the {targets[0].name} mailbox" if len(targets) == 1 else "your mailboxes"
+    pending_note = ""
+    if pending == 1:
+        pending_note = (
+            " 1 more new email arrived just now and has not been checked yet; it will be checked again shortly."
+        )
+    elif pending > 1:
+        pending_note = (
+            f" {pending} more new emails arrived just now and have not been checked yet; "
+            "they will be checked again shortly."
+        )
     if not important:
         if checked == 0 and failed:
             return "I couldn't check " + ", ".join(failed) + " right now; the mail server did not respond."
-        text = f"No important unread emails in {scope} in the last 24 hours, sir."
+        text = f"No important unread emails in {scope} in the last 24 hours, sir." + pending_note
         if failed:
             text += " I could not check the " + ", ".join(failed) + " mailbox right now."
         return text
@@ -578,7 +673,7 @@ def check_emails_text(
     extra = len(important) - len(lines)
     tail = f" Plus {extra} more." if extra > 0 else ""
     noun = "email" if len(important) == 1 else "emails"
-    text = f"{len(important)} important unread {noun} in {scope}: " + " | ".join(lines) + "." + tail
+    text = f"{len(important)} important unread {noun} in {scope}: " + " | ".join(lines) + "." + tail + pending_note
     if failed:
         text += " I could not check the " + ", ".join(failed) + " mailbox right now."
     return text
@@ -803,6 +898,14 @@ class EmailWatcher:
                 except Exception as exc:
                     logger.warning("Email triage failed for mailbox %s (%s)", account.name, exc.__class__.__name__)
                     continue
+                if result.get("failed"):
+                    # Transient Groq failure (for example a 429): leave this and the remaining emails
+                    # unseen so the next poll retries them instead of losing an important email.
+                    logger.warning(
+                        "Email triage for mailbox %s did not complete; leaving the email for the next check",
+                        account.name,
+                    )
+                    return None
                 if not result.get("important"):
                     continue
                 if bool(getattr(self._sip, "call_active", False)) or not bool(

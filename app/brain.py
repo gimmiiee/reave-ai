@@ -14,7 +14,7 @@ import httpx
 
 from . import tools
 from .audio import pcm_to_wav
-from .email_watcher import email_fallback_opener
+from .email_watcher import email_fallback_opener, format_mailboxes_for_prompt
 
 logger = logging.getLogger("jarvis.brain")
 
@@ -121,11 +121,11 @@ TOOLS - USE THEM WHENEVER THEY APPLY
 11. cancel_reminder
    - Use when the caller wants to cancel a reminder. Pass its number; call list_reminders first if you do not know it. Confirm briefly once it is cancelled.
 12. check_emails
-   - Use when the caller asks about their email, for example "any important emails?", "did anyone email me?" or "check my work mail". Pass mailbox_name only when the caller names a specific mailbox; otherwise leave it empty to check every configured mailbox. Report only the important messages, one short sentence each with the sender and the gist; never read out raw tool output, email addresses or long subjects. If the tool says email is not set up, say so plainly.
+   - Use when the caller asks about their email, for example "any important emails?", "did anyone email me?" or "check my work mail". Pass mailbox_name only when the caller names a specific mailbox; otherwise leave it empty to check every configured mailbox. The caller's mailboxes and their addresses are listed under CONFIGURED MAILBOXES at the end of these instructions, so map phrases like "my Gmail" or "my Support mail" straight to the matching mailbox name without asking the caller for their address. Report only the important messages, one short sentence each with the sender and the gist; never read out raw tool output, email addresses or long subjects. If the tool says email is not set up or that some new emails have not been checked yet, say so plainly.
 13. send_email
    - Use to send a new email or reply when the caller asks, for example "email Ali that I will be late" or "reply to that email and tell him yes".
    - CONFIRM FIRST: before calling send_email, always repeat back verbally the sender mailbox, the recipient's email address, the subject and a one-sentence summary of the message, and ask the caller to confirm. Call send_email only after the caller clearly agrees. If they correct any detail, read the corrected details back and confirm again.
-   - When replying to an email JARVIS announced, send from the same mailbox and pass that email's Message-ID as in_reply_to; both are given in the call context. After the tool confirms, say briefly that it was sent, for example "Sent, sir." If it fails, say plainly that it could not be sent.
+   - When replying to an email JARVIS announced, send from the same mailbox and pass that email's Message-ID as in_reply_to; both are given in the call context. The configured mailboxes and their addresses are listed under CONFIGURED MAILBOXES at the end of these instructions; use those names and addresses instead of asking the caller for them. After the tool confirms, say briefly that it was sent, for example "Sent, sir." If it fails, say plainly that it could not be sent.
 - Tool results are raw data for you and are never lines to read aloud: never speak URLs, JSON, result keys, code or markdown. Turn what you learn into plain, natural spoken sentences.
 
 GENERAL BEHAVIOUR
@@ -652,6 +652,14 @@ class JarvisBrain:
             text = (note or "").strip()
             if text:
                 parts.append(text)
+        # Mailbox names and addresses (never passwords) are read from EMAIL_ACCOUNTS_JSON so the
+        # model can resolve "my Gmail" or "my Support mail" without asking the caller.
+        try:
+            mailboxes = format_mailboxes_for_prompt()
+        except Exception:  # pragma: no cover - defensive
+            mailboxes = ""
+        if mailboxes:
+            parts.append(mailboxes)
         try:
             current = tools.get_current_time(self._clock())
         except Exception:  # pragma: no cover - defensive

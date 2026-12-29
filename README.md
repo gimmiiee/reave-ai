@@ -187,7 +187,7 @@ History keeps the last `MAX_HISTORY_MESSAGES` (16) messages per call. The only t
 
 ### Groq rate limits
 
-Every Groq request (speech recognition, chat and the reminder or email opener) goes through one wrapper that retries once on a 429 rate limit after a 1.5 second pause (server errors and network blips get a shorter 0.8 second pause). If the retry is rate-limited too, the request gives up politely: a chat turn speaks the short apology, and a reminder or email call falls back to its plain opener. Background email triage calls Groq directly without the retry; if that request fails or the answer is unreadable, the email is recorded as not important and skipped rather than announced.
+Every Groq request (speech recognition, chat and the reminder or email opener) goes through one wrapper that retries once on a 429 rate limit after a 1.5 second pause (server errors and network blips get a shorter 0.8 second pause). If the retry is rate-limited too, the request gives up politely: a chat turn speaks the short apology, and a reminder or email call falls back to its plain opener. Background email triage calls Groq directly without the retry. If that request fails or the answer is unreadable (for example a 429), nothing is recorded for that email: it stays unseen, the watcher skips the rest of that poll and retries on its next 5-minute pass, so an important email is never lost to a transient rate limit. During a live call, `check_emails` also limits itself to at most 3 new emails triaged with a 0.8 second pause between requests, leaving the rest unseen for the background watcher, so it does not compete with the voice conversation for the same per-minute quota.
 
 ## 7. Proactive reminders
 
@@ -243,7 +243,7 @@ Every 5 minutes the watcher checks each configured mailbox and triages new mail 
 
 - Only **unread** (`UNSEEN`) messages from the last 24 hours are considered, newest first, fetched read-only with `BODY.PEEK[]` so checking mail never marks it read in your mail app. Up to 25 messages per mailbox are inspected and each body is trimmed to about 400 characters of plain text.
 - Groq decides whether each email is `important` and writes a one-sentence spoken summary. Promotions, newsletters and automated noise are marked not important.
-- Every triaged Message-ID is written to the `seen_emails` table in `data/memory.db` (first write wins), so each email is triaged and announced at most once, even across restarts. Mail without a Message-ID header gets a stable synthetic one.
+- Every **successfully** triaged Message-ID is written to the `seen_emails` table in `data/memory.db` (first write wins), so each email is triaged and announced at most once, even across restarts. Mail without a Message-ID header gets a stable synthetic one. If the Groq triage request fails (a 429, a network error, an unreadable answer), that email is not recorded at all; the watcher stops that poll and tries again on the next 5-minute pass.
 - When an important email arrives, no call is active, SIP is registered and at least 10 minutes have passed since the last announcement call, Groq writes a casual one-sentence opener naming the mailbox, sender and gist, and JARVIS rings `TARGET_SIP_URI`. If Groq fails: "Hey Ghilmaan, quick heads-up from your Work mailbox: Ali asked if you are free for dinner tonight."
 - One call is placed per tick; if several important emails arrive together, the rest wait out the 10-minute cooldown.
 
@@ -255,9 +255,14 @@ The call's conversation history starts with a system note (followed by the opene
 
 Like the reminder note, it stays pinned when old turns are trimmed (and takes precedence over a reminder note), so "who sent it?" and "reply to that and tell him eight works" are handled from the call itself.
 
+### What JARVIS knows about your mailboxes
+
+The system prompt ends with a `CONFIGURED MAILBOXES` section built from `EMAIL_ACCOUNTS_JSON`: one `- Name: address` line per mailbox (for example `- Gmail: you@gmail.com`, `- Support: help@yourdomain.com`). **Only names and addresses are included - never passwords or server settings.** This lets you say "check my Gmail" or "email my Support mail" and have JARVIS map it to the right mailbox without asking you to spell out your own address. If no mailboxes are configured, the section says so plainly.
+
 ### Checking and sending during a call
 
-- `check_emails(mailbox_name?)` answers "any important emails?" or "check my work mail": it looks at unread mail from the last 24 hours in one mailbox or all of them, reuses the stored triage for anything already seen, and reports only the important messages with sender and gist. A mailbox that cannot be reached is reported plainly.
+- `check_emails(mailbox_name?)` answers "any important emails?" or "check my work mail": it looks at unread mail from the last 24 hours in one mailbox or all of them, reuses the stored triage for anything already seen (no Groq request for those), and reports only the important messages with sender and gist. A mailbox that cannot be reached is reported plainly.
+- To keep a live call from colliding with the voice conversation's Groq quota, `check_emails` triages at most **3 new emails** per call and pauses **0.8 seconds** between triage requests. Any further new emails are left unseen and the answer says how many "have not been checked yet; they will be checked again shortly" - the background watcher picks them up on its full pass. If a triage request fails (for example a 429), `check_emails` stops asking Groq for the rest of that call and leaves those emails unseen to be retried, instead of recording them as not important.
 - `send_email(mailbox_name, to_address, subject, body, in_reply_to?)` sends a new email or a reply from a configured mailbox. **Confirmation comes first:** the system prompt makes JARVIS repeat back the sender mailbox, recipient address, subject and a one-sentence summary and wait for you to agree before calling the tool. When replying to an announced email, the same mailbox and the email's Message-ID are passed as `in_reply_to` (the `In-Reply-To` / `References` headers are set). Invalid recipients, an empty body and SMTP failures are spoken as short plain errors without leaking server details; a malformed reply id falls back to sending a plain new email.
 
 | Variable | Default | Notes |

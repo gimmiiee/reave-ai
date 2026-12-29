@@ -12,6 +12,8 @@ import pytest
 
 from app import email_watcher, memory
 from app.email_watcher import (
+    CHECK_EMAILS_MAX_TRIAGE,
+    CHECK_EMAILS_TRIAGE_PAUSE_SECONDS,
     EMAIL_COOLDOWN_SECONDS,
     EMAIL_POLL_SECONDS,
     EmailAccount,
@@ -20,6 +22,7 @@ from app.email_watcher import (
     check_emails_text,
     email_fallback_opener,
     find_account,
+    format_mailboxes_for_prompt,
     parse_email_accounts,
     parse_triage,
     send_email_text,
@@ -406,7 +409,7 @@ def test_triage_email_sends_email_context_to_groq_and_parses_answer():
     item = sample_item()
     client = FakeGroq(triage_json(True, "Ali asked if you are free for dinner tonight."))
     result = triage_email(item, client=client)
-    assert result == {"important": True, "summary": "Ali asked if you are free for dinner tonight."}
+    assert result == {"important": True, "summary": "Ali asked if you are free for dinner tonight.", "ok": True}
 
     call = client.calls[0]
     assert call["url"] == email_watcher.GROQ_CHAT_URL == "https://api.groq.com/openai/v1/chat/completions"
@@ -443,18 +446,26 @@ def test_triage_email_falls_back_on_errors_missing_key_and_missing_summary():
     # Important but no summary: a plain sentence is built from the sender and subject.
     result = triage_email(item, client=FakeGroq('{"important": true, "summary": ""}'))
     assert result["important"] is True and "Ali Khan" in result["summary"] and "Dinner tonight?" in result["summary"]
-    # HTTP errors and network exceptions never raise.
-    assert triage_email(item, client=FakeGroq("x", status_code=500)) == {"important": False, "summary": ""}
-    assert triage_email(item, client=FakeGroq(error=RuntimeError("groq down"))) == {"important": False, "summary": ""}
+    # HTTP errors and network exceptions never raise; ok=False marks them as failures to retry.
+    failed = {"important": False, "summary": "", "ok": False}
+    assert triage_email(item, client=FakeGroq("x", status_code=500)) == failed
+    assert triage_email(item, client=FakeGroq("x", status_code=429)) == failed
+    assert triage_email(item, client=FakeGroq(error=RuntimeError("groq down"))) == failed
     # Unreadable JSON body.
     class BadJson:
         def post(self, url, headers=None, json=None):
             raise ValueError("bad body")
 
-    assert triage_email(item, client=BadJson()) == {"important": False, "summary": ""}
+    assert triage_email(item, client=BadJson()) == failed
+    # A 200 response without usable message content (for example a tool-call reply) is a failure too.
+    class NoContent:
+        def post(self, url, headers=None, json=None):
+            return FakeResponse(200, {"choices": [{"message": {"content": None}}]})
+
+    assert triage_email(item, client=NoContent()) == failed
     # No API key: no request is made at all.
     no_key_client = FakeGroq(triage_json(True))
-    assert triage_email(item, client=no_key_client, api_key="") == {"important": False, "summary": ""}
+    assert triage_email(item, client=no_key_client, api_key="") == failed
     assert no_key_client.calls == []
 
 
@@ -466,6 +477,7 @@ def test_triage_and_record_stores_result_and_reuses_it_without_asking_groq_again
         "message_id": "<abc123@example.com>", "mailbox": "Work", "sender": "Ali Khan <ali@example.com>",
         "subject": "Dinner tonight?", "date": "Tue, 29 Dec 2026 18:00:00 +0500",
         "important": True, "summary": "Ali asked if you are free for dinner tonight.",
+        "fresh": True, "failed": False,
     }
     assert len(first.calls) == 1
     stored = memory.get_seen_email("<abc123@example.com>")
@@ -478,6 +490,7 @@ def test_triage_and_record_stores_result_and_reuses_it_without_asking_groq_again
     second = FakeGroq(triage_json(False, "Different answer"))
     again = triage_and_record(item, client=second)
     assert again["important"] is True and again["summary"] == "Ali asked if you are free for dinner tonight."
+    assert again["fresh"] is False and again["failed"] is False
     assert second.calls == []
 
 
@@ -769,7 +782,7 @@ async def test_tick_announces_important_email_with_llm_opener_and_pins_context(m
     assert call["email_context"] == {
         "message_id": "<w1@example.com>", "mailbox": "Work", "sender": "Ali Khan <ali@example.com>",
         "subject": "Dinner tonight?", "date": "Tue, 29 Dec 2026 18:00:00 +0500",
-        "important": True, "summary": expected_summary,
+        "important": True, "summary": expected_summary, "fresh": True, "failed": False,
     }
     stored = memory.get_seen_email("<w1@example.com>")
     assert stored["important"] is True and stored["summary"] == expected_summary
@@ -928,11 +941,27 @@ async def test_tick_triage_failure_does_not_call_and_background_loop_starts_and_
     work = make_account("Work")
     inbox(work, email_raw(message_id="<w1@example.com>"))
     _use_fake_imap(monkeypatch)
-    # Groq unreachable: the email is treated as not important (never announced) and recorded.
-    watcher, sip, brain, _ = make_watcher(accounts=[work], triage_client=FakeGroq(error=RuntimeError("groq down")))
+    # Groq unreachable: the failure is never recorded as "not important"; the email stays unseen so
+    # the next poll retries it, and nothing is announced or recorded.
+    groq = FakeGroq(error=RuntimeError("groq down"))
+    watcher, sip, brain, _ = make_watcher(accounts=[work], triage_client=groq)
     assert await watcher.tick() is None
     assert sip.calls == [] and brain.calls == []
-    assert memory.get_seen_email("<w1@example.com>")["important"] is False
+    assert memory.get_seen_email("<w1@example.com>") is None
+    assert memory.is_email_seen("<w1@example.com>") is False
+    assert len(groq.calls) == 1
+
+    # Once Groq recovers, the very next tick triages the same email and announces it.
+    groq.error = None
+    groq.contents = [triage_json(True, "Ali asked if you are free for dinner tonight.")]
+    announced = await watcher.tick()
+    assert isinstance(announced, FetchedEmail) and announced.message_id == "<w1@example.com>"
+    assert len(sip.calls) == 1 and len(groq.calls) == 2
+    assert memory.get_seen_email("<w1@example.com>")["important"] is True
+    with sqlite3.connect(memory.default_db_path()) as conn:
+        conn.execute("DELETE FROM seen_emails")
+    sip.calls.clear()
+    brain.calls.clear()
 
     # Background loop dispatches, is idempotent, and stops cleanly.
     with sqlite3.connect(memory.default_db_path()) as conn:
@@ -1015,3 +1044,217 @@ async def test_watcher_true_cooldown_is_configured_for_ten_minutes_and_uses_sett
     # A reminder text is never attached to an email call (and vice versa).
     assert sip.calls[0]["reminder"] == ""
     assert sip.calls[0]["email_context"]["mailbox"] == "Work"
+
+# --------------------------------------------------------------------------- system prompt mailbox list
+def test_format_mailboxes_for_prompt_lists_names_and_addresses_but_never_passwords():
+    accounts = [
+        make_account("Gmail", user="ghilman.personal@gmail.com", password="gmail-secret-pw"),
+        make_account("Support", user="support@reave.example", password="support-secret-pw"),
+        make_account("Ghilman (GLIMAY)", user="ghilman@reave.example", password="glimay-secret-pw"),
+    ]
+    text = format_mailboxes_for_prompt(accounts)
+    assert text.startswith(
+        "CONFIGURED MAILBOXES\n"
+        "- Gmail: ghilman.personal@gmail.com\n"
+        "- Support: support@reave.example\n"
+        "- Ghilman (GLIMAY): ghilman@reave.example\n"
+    )
+    for secret in ("gmail-secret-pw", "support-secret-pw", "glimay-secret-pw"):
+        assert secret not in text
+    assert 'When the caller says "my Gmail", "my Support mail" or similar' in text
+    assert "never ask the caller to spell out their own address" in text
+    assert "Use the mailbox name for check_emails and send_email" in text
+    assert "do not read the addresses aloud unless the caller asks" in text
+    # No accounts at all: the section still appears and says email is not set up.
+    assert format_mailboxes_for_prompt([]) == (
+        "CONFIGURED MAILBOXES\n"
+        "No email mailboxes are configured yet, so email is not set up. "
+        "If the caller asks about email, say so plainly."
+    )
+
+
+def test_format_mailboxes_for_prompt_reads_env_caches_and_refreshes_on_change(monkeypatch):
+    monkeypatch.delenv("EMAIL_ACCOUNTS_JSON", raising=False)
+    assert format_mailboxes_for_prompt().startswith(
+        "CONFIGURED MAILBOXES\nNo email mailboxes are configured yet"
+    )
+
+    payload = [
+        {"name": "Gmail", "imap_host": "imap.gmail.com", "user": "me@gmail.com", "pass": "gmail-app-pw"},
+        {"name": "Support", "imap_host": "imap.support.example", "user": "help@support.example", "pass": "support-app-pw"},
+    ]
+    monkeypatch.setenv("EMAIL_ACCOUNTS_JSON", json.dumps(payload))
+    first = format_mailboxes_for_prompt()
+    assert "- Gmail: me@gmail.com" in first and "- Support: help@support.example" in first
+    assert "gmail-app-pw" not in first and "support-app-pw" not in first
+    assert format_mailboxes_for_prompt() == first  # cached while the env value is unchanged
+    assert email_watcher._MAILBOX_PROMPT_CACHE["raw"] == json.dumps(payload)
+
+    # Changing the env value refreshes the cached section on the next call.
+    monkeypatch.setenv("EMAIL_ACCOUNTS_JSON", json.dumps([payload[0]]))
+    updated = format_mailboxes_for_prompt()
+    assert "- Gmail: me@gmail.com" in updated
+    assert "help@support.example" not in updated
+    assert "- Support:" not in updated
+
+    # Invalid JSON means no mailboxes configured, never an exception.
+    monkeypatch.setenv("EMAIL_ACCOUNTS_JSON", "not json")
+    assert format_mailboxes_for_prompt().startswith(
+        "CONFIGURED MAILBOXES\nNo email mailboxes are configured yet"
+    )
+
+
+# --------------------------------------------------------------------------- check_emails pacing and failures
+class _FakeTime:
+    def __init__(self):
+        self.sleeps: list[float] = []
+
+    def sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
+
+
+class _SequenceGroq:
+    """Returns queued (status_code, content) responses; a status of "error" raises instead."""
+
+    def __init__(self, *responses):
+        self.responses = list(responses)
+        self.calls: list[dict] = []
+
+    def post(self, url, headers=None, json=None):
+        self.calls.append({"url": url, "headers": headers or {}, "json": json})
+        status, content = self.responses.pop(0) if self.responses else (500, "no response queued")
+        if status == "error":
+            raise RuntimeError("groq down")
+        return FakeResponse(status, {"choices": [{"message": {"content": content}}]})
+
+
+def test_check_emails_text_caps_triage_pauses_between_requests_and_leaves_the_rest_for_the_watcher(monkeypatch):
+    work = make_account("Work")
+    personal = make_account("Personal")
+    _use_fake_imap(monkeypatch)
+    inbox(
+        work,
+        email_raw(sender="Old Work <old@example.com>", subject="Old news", message_id="<w1@example.com>"),
+        email_raw(sender="Mid Work <mid@example.com>", subject="Mid news", message_id="<w2@example.com>"),
+        email_raw(sender="New Work <new@example.com>", subject="New news", message_id="<w3@example.com>"),
+    )
+    inbox(
+        personal,
+        email_raw(sender="Ali Khan <ali@example.com>", subject="Dinner tonight?", message_id="<p1@example.com>"),
+        email_raw(sender="Bank <alerts@bank.example>", subject="Card payment due", message_id="<p2@example.com>"),
+    )
+    fake_time = _FakeTime()
+    monkeypatch.setattr(email_watcher, "time", fake_time)
+    assert (CHECK_EMAILS_MAX_TRIAGE, CHECK_EMAILS_TRIAGE_PAUSE_SECONDS) == (3, 0.8)
+
+    # Newest first in each mailbox: Work has w3, w2, w1 then Personal has p2, p1.
+    client = FakeGroq(
+        triage_json(True, "New Work says the server is down."),
+        triage_json(False, "Mid Work sent a newsletter."),
+        triage_json(True, "Old Work asked for the report."),
+        triage_json(True, "The bank says your card payment is due on Friday."),
+        triage_json(False, "Ali is just chatting."),
+    )
+    text = check_emails_text(None, accounts=[work, personal], now=NOW, client=client)
+    # Only three new emails are sent to Groq during a live call, with a short pause between requests.
+    assert len(client.calls) == 3
+    assert fake_time.sleeps == [0.8, 0.8]
+    assert text.startswith(
+        "2 important unread emails in your mailboxes: "
+        "1. From New Work <new@example.com> (Work): New Work says the server is down | "
+        "2. From Old Work <old@example.com> (Work): Old Work asked for the report."
+    )
+    assert text.endswith(
+        " 2 more new emails arrived just now and have not been checked yet; they will be checked again shortly."
+    )
+    assert memory.get_seen_email("<w3@example.com>")["important"] is True
+    assert memory.get_seen_email("<w2@example.com>")["important"] is False
+    assert memory.get_seen_email("<w1@example.com>")["important"] is True
+    assert memory.is_email_seen("<p1@example.com>") is False
+    assert memory.is_email_seen("<p2@example.com>") is False
+
+    # A second check reuses the three stored triage results without asking Groq again or pausing;
+    # only the two Personal emails are new, and they fit under the cap.
+    fake_time.sleeps.clear()
+    second_client = FakeGroq(
+        triage_json(True, "The bank says your card payment is due on Friday."),
+        triage_json(False, "Ali is just chatting."),
+    )
+    second = check_emails_text(None, accounts=[work, personal], now=NOW, client=second_client)
+    assert len(second_client.calls) == 2
+    assert fake_time.sleeps == [0.8]
+    assert "3 important unread emails in your mailboxes" in second
+    assert "The bank says your card payment is due on Friday" in second
+    assert "has not been checked yet" not in second
+    assert memory.is_email_seen("<p1@example.com>") is True and memory.is_email_seen("<p2@example.com>") is True
+
+
+def test_check_emails_text_cap_uses_singular_pending_note_for_one_leftover(monkeypatch):
+    work = make_account("Work")
+    _use_fake_imap(monkeypatch)
+    inbox(work, *(email_raw(message_id=f"<w{i + 1}@example.com>") for i in range(4)))
+    fake_time = _FakeTime()
+    monkeypatch.setattr(email_watcher, "time", fake_time)
+    client = FakeGroq(*(triage_json(False, "A newsletter.") for _ in range(3)))
+    text = check_emails_text(None, accounts=[work], now=NOW, client=client)
+    assert len(client.calls) == 3 and fake_time.sleeps == [0.8, 0.8]
+    assert text == (
+        "No important unread emails in the Work mailbox in the last 24 hours, sir."
+        " 1 more new email arrived just now and has not been checked yet; it will be checked again shortly."
+    )
+    # Oldest email (w1) stays unseen for the background watcher.
+    assert memory.is_email_seen("<w1@example.com>") is False
+    assert memory.is_email_seen("<w2@example.com>") is True
+
+
+def test_check_emails_text_stops_after_a_triage_failure_and_leaves_mail_unseen(monkeypatch):
+    work = make_account("Work")
+    _use_fake_imap(monkeypatch)
+    inbox(
+        work,
+        email_raw(sender="Old <old@example.com>", subject="Third", message_id="<w1@example.com>"),
+        email_raw(sender="Mid <mid@example.com>", subject="Second", message_id="<w2@example.com>"),
+        email_raw(sender="Ali Khan <ali@example.com>", subject="Dinner tonight?", message_id="<w3@example.com>"),
+    )
+    fake_time = _FakeTime()
+    monkeypatch.setattr(email_watcher, "time", fake_time)
+    # Newest first: w3 is important, w2 hits a 429, and w1 must never be sent to Groq at all.
+    client = _SequenceGroq(
+        (200, triage_json(True, "Ali asked if you are free for dinner tonight.")),
+        (429, ""),
+        (200, triage_json(True, "Third email should never be triaged now.")),
+    )
+    text = check_emails_text(None, accounts=[work], now=NOW, client=client)
+    assert len(client.calls) == 2  # nothing is sent after the 429
+    assert fake_time.sleeps == [0.8]  # one pause before the second request, none after the failure
+    assert text.startswith(
+        "1 important unread email in the Work mailbox: "
+        "1. From Ali Khan <ali@example.com>: Ali asked if you are free for dinner tonight."
+    )
+    assert text.endswith(
+        " 2 more new emails arrived just now and have not been checked yet; they will be checked again shortly."
+    )
+    assert memory.get_seen_email("<w3@example.com>")["important"] is True
+    assert memory.is_email_seen("<w2@example.com>") is False  # never recorded as "not important"
+    assert memory.is_email_seen("<w1@example.com>") is False
+
+
+def test_check_emails_text_reports_unchecked_mail_when_every_triage_fails(monkeypatch):
+    work = make_account("Work")
+    _use_fake_imap(monkeypatch)
+    inbox(
+        work,
+        email_raw(message_id="<w1@example.com>"),
+        email_raw(message_id="<w2@example.com>"),
+    )
+    fake_time = _FakeTime()
+    monkeypatch.setattr(email_watcher, "time", fake_time)
+    client = _SequenceGroq(("error", ""), (200, triage_json(True, "Never reached.")))
+    text = check_emails_text(None, accounts=[work], now=NOW, client=client)
+    assert len(client.calls) == 1 and fake_time.sleeps == []
+    assert text == (
+        "No important unread emails in the Work mailbox in the last 24 hours, sir."
+        " 2 more new emails arrived just now and have not been checked yet; they will be checked again shortly."
+    )
+    assert memory.is_email_seen("<w1@example.com>") is False
+    assert memory.is_email_seen("<w2@example.com>") is False
