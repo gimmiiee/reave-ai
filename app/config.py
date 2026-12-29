@@ -117,7 +117,7 @@ class Settings:
     vad_min_threshold_db: float = -46.0
     vad_noise_margin_db: float = 7.0
     max_call_minutes: float = 30.0
-    max_history_messages: int = 16
+    max_history_messages: int = 12
 
     # --- Misc ---
     data_dir: Path = Path("./data")
@@ -203,7 +203,7 @@ class Settings:
             vad_min_threshold_db=_number(env, "VAD_MIN_THRESHOLD_DB", -46.0, float, -80.0, -10.0),
             vad_noise_margin_db=_number(env, "VAD_NOISE_MARGIN_DB", 7.0, float, 2.0, 30.0),
             max_call_minutes=_number(env, "MAX_CALL_MINUTES", 30.0, float, 1.0, 480.0),
-            max_history_messages=_number(env, "MAX_HISTORY_MESSAGES", 16, int, 2, 100),
+            max_history_messages=_number(env, "MAX_HISTORY_MESSAGES", 12, int, 2, 100),
             data_dir=Path(_env(env, "DATA_DIR", "./data") or "./data"),
             ffmpeg_bin=_env(env, "FFMPEG_BIN", "ffmpeg") or "ffmpeg",
         )

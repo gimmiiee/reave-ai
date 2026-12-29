@@ -269,13 +269,13 @@ async def test_reply_retries_once_on_server_error(monkeypatch):
     assert sleeps == [brain_module.RETRY_DELAY_SECONDS] == [0.8]
 
 
-async def test_reply_retries_once_on_rate_limit_after_one_and_a_half_seconds(monkeypatch):
+async def test_reply_retries_rate_limit_with_two_second_then_three_and_a_half_second_waits(monkeypatch):
     calls = []
     sleeps: list[float] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         calls.append(request)
-        if len(calls) == 1:
+        if len(calls) <= 2:
             return httpx.Response(429, json={"error": {"message": "Rate limit reached"}})
         return chat_response("Back after the pause, sir.")
 
@@ -285,11 +285,11 @@ async def test_reply_retries_once_on_rate_limit_after_one_and_a_half_seconds(mon
         sleeps.append(seconds)
 
     monkeypatch.setattr(brain_module.asyncio, "sleep", fake_sleep)
-    assert brain_module.RATE_LIMIT_RETRY_SECONDS == 1.5
+    assert brain_module.RATE_LIMIT_RETRY_DELAYS == (2.0, 3.5)
     brain = make_brain(handler)
     assert await brain.reply([], "hello") == "Back after the pause, sir."
-    assert len(calls) == 2  # one retry, no more
-    assert sleeps == [1.5]
+    assert len(calls) == 3  # first attempt plus two retries
+    assert sleeps == [2.0, 3.5]
 
 
 async def test_reminder_opener_retries_once_on_rate_limit_then_uses_the_llm_line(monkeypatch):
@@ -312,10 +312,10 @@ async def test_reminder_opener_retries_once_on_rate_limit_then_uses_the_llm_line
     opener = await brain.compose_reminder_opener("take your medicine", now=REMINDER_NOW)
     assert opener == "Hey Ghilmaan, time to take your medicine."
     assert len(calls) == 2
-    assert sleeps == [1.5]
+    assert sleeps == [2.0]
 
 
-async def test_reminder_opener_falls_back_after_two_rate_limits(monkeypatch):
+async def test_reminder_opener_falls_back_after_three_rate_limits(monkeypatch):
     calls = []
     sleeps: list[float] = []
 
@@ -332,8 +332,8 @@ async def test_reminder_opener_falls_back_after_two_rate_limits(monkeypatch):
     brain = make_brain(handler)
     opener = await brain.compose_reminder_opener("take your medicine", now=REMINDER_NOW)
     assert opener == reminder_fallback_opener("take your medicine")
-    assert len(calls) == 2  # one attempt plus exactly one retry
-    assert sleeps == [1.5]
+    assert len(calls) == 3  # one attempt plus exactly two retries
+    assert sleeps == [2.0, 3.5]
 
 
 async def test_transcription_also_waits_and_retries_once_on_rate_limit(monkeypatch):
@@ -356,11 +356,12 @@ async def test_transcription_also_waits_and_retries_once_on_rate_limit(monkeypat
     assert await brain.transcribe(b"\x00\x00" * 160) == "hello jarvis"
     assert len(calls) == 2
     assert calls[0].url.path == calls[1].url.path == "/openai/v1/audio/transcriptions"
-    assert sleeps == [1.5]
+    assert sleeps == [2.0]
 
 
-async def test_reply_rate_limit_twice_raises_brain_error(monkeypatch):
+async def test_reply_rate_limit_three_times_raises_brain_error(monkeypatch):
     calls = []
+    sleeps: list[float] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         calls.append(request)
@@ -368,7 +369,8 @@ async def test_reply_rate_limit_twice_raises_brain_error(monkeypatch):
 
     import app.brain as brain_module
 
-    async def fast_sleep(_seconds: float) -> None:
+    async def fast_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
         return None
 
     monkeypatch.setattr(brain_module.asyncio, "sleep", fast_sleep)
@@ -377,7 +379,8 @@ async def test_reply_rate_limit_twice_raises_brain_error(monkeypatch):
 
     with pytest.raises(BrainError) as info:
         await brain.reply([], "hello")
-    assert len(calls) == 2
+    assert len(calls) == 3  # one attempt plus two retries, no more
+    assert sleeps == [2.0, 3.5]
     assert "rate" in str(info.value).lower()
     assert info.value.spoken
 
@@ -788,12 +791,20 @@ async def test_compose_reminder_opener_keeps_the_line_short():
 
 def test_system_prompt_has_caller_name_and_memory_update_rules():
     prompt = " ".join(SYSTEM_PROMPT.split())
-    # Spelling for when the caller explicitly asks; phonetic spelling for normal TTS output.
+    # Spelling for when the caller explicitly asks; speech always addresses the caller as "sir".
     assert "spelled G-h-i-l-m-a-n" in prompt
     assert 'spell it letter by letter as "G-H-I-L-M-A-N"' in prompt
-    assert 'write it phonetically as "Ghilmaan"' in prompt
-    assert "Never spell it letter by letter unless the caller explicitly asks" in prompt
+    assert "Never spell it letter by letter otherwise" in prompt
     assert "Rilman" in prompt and "Vilma" in prompt  # garbled STT variants map to Ghilman
+    assert 'Always address the caller as "sir", never by his name' in prompt
+    assert 'Always address the caller as "sir". Never say "Ghilman", "Ghilmaan" or any other version of his name out loud' in prompt
+    assert "stick to \"sir\"" in prompt
+    assert "never as a way of addressing him" in prompt
+    # Nothing in the prompt tells JARVIS to say the name out loud any more; the only mention is the ban.
+    assert 'write it phonetically as "Ghilmaan"' not in prompt
+    assert 'Noted, Ghilmaan' not in prompt
+    assert prompt.count("Ghilmaan") == 1  # only inside "Never say \"Ghilman\", \"Ghilmaan\" ... out loud"
+    assert 'for example "Noted, sir; I shall remember that."' in prompt
     # Correcting a remembered fact: forget the old value, remember the new one, then confirm briefly.
     assert (
         "ALWAYS call forget_fact on the old value and remember_fact with the new value before you reply"
@@ -816,12 +827,16 @@ def test_system_prompt_has_email_rules_and_send_confirmation():
     assert "without asking the caller for their address" in prompt
     assert "The configured mailboxes and their addresses are listed under CONFIGURED MAILBOXES" in prompt
     assert "use those names and addresses instead of asking the caller for them" in prompt
-    # Sending mail: verbal confirmation of every detail before any send.
+    # Sending mail: never on the first asking turn; verbal confirmation of every detail first.
     assert "CONFIRM FIRST" in prompt
-    assert "always repeat back verbally the sender mailbox, the recipient's email address, the subject" in prompt
-    assert "and a one-sentence summary of the message, and ask the caller to confirm" in prompt
-    assert "Call send_email only after the caller clearly agrees." in prompt
-    assert "If they correct any detail, read the corrected details back and confirm again." in prompt
+    assert "NEVER call send_email on the first turn the caller asks to send an email" in prompt
+    assert "On that turn, without calling any tool, read back to the caller the sender mailbox" in prompt
+    assert "the recipient's email address, the subject and the body or a one-sentence summary of the message" in prompt
+    assert "ask the caller to confirm, and end your turn" in prompt
+    assert 'Call send_email only after the caller gives an explicit "yes" or clear confirmation on the next turn.' in prompt
+    assert "If they correct any detail, read the corrected details back and ask for confirmation again" in prompt
+    assert "a correction is never permission to send" in prompt
+    assert "If the caller does not clearly confirm, do not send." in prompt
     assert "same mailbox and pass that email's Message-ID as in_reply_to" in prompt
     assert "both are given in the call context" in prompt
     assert 'for example "Sent, sir."' in prompt
@@ -939,7 +954,7 @@ async def test_compose_email_opener_keeps_the_line_short_and_retries_once_on_rat
     brain = make_brain(rate_limited_handler)
     opener = await brain.compose_email_opener("Ali asked about dinner.", mailbox="Work", now=REMINDER_NOW)
     assert opener == "Hey Ghilmaan, Ali emailed your inbox about dinner tonight."
-    assert len(calls) == 2 and sleeps == [1.5]
+    assert len(calls) == 2 and sleeps == [2.0]
 
 
 async def test_brain_routes_email_tools_through_the_local_tool_runner(monkeypatch):
