@@ -304,8 +304,8 @@ class CallSession:
         self.transcript.append((user_text, reply))
 
     async def _run_fillers(self, turn: _Turn) -> None:
-        """Play 'Yes, sir.' if the reply is slow and 'One moment, sir.' if it is slower still."""
-        if not getattr(self._settings, "ack_enabled", True):
+        """Play 'Yes, sir.' / 'One moment, sir.' only when ACK_ENABLED=true (off by default)."""
+        if not getattr(self._settings, "ack_enabled", False):
             return
         ack_delay = max(0.0, float(self._settings.ack_delay_s))
         filler_delay = max(ack_delay + 0.05, float(self._settings.filler_delay_s))

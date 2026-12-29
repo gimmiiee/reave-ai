@@ -102,7 +102,7 @@ class Settings:
 
     # --- Voice behaviour ---
     greeting: str = GREETING_TEXT
-    ack_enabled: bool = True
+    ack_enabled: bool = False
     ack_delay_s: float = 0.25
     filler_delay_s: float = 1.1
     barge_in: bool = True
@@ -184,7 +184,7 @@ class Settings:
             http_host=_env(env, "HTTP_HOST", "0.0.0.0") or "0.0.0.0",
             http_port=_number(env, "HTTP_PORT", 8080, int, 1, 65535),
             greeting=_env(env, "GREETING", GREETING_TEXT) or GREETING_TEXT,
-            ack_enabled=_bool(env, "ACK_ENABLED", True),
+            ack_enabled=_bool(env, "ACK_ENABLED", False),
             ack_delay_s=_number(env, "ACK_DELAY_MS", 250, int, 0, 5000) / 1000.0,
             filler_delay_s=_number(env, "FILLER_DELAY_MS", 1100, int, 100, 15000) / 1000.0,
             barge_in=_bool(env, "BARGE_IN", True),

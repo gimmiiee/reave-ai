@@ -370,6 +370,25 @@ async def test_ack_disabled_plays_no_fillers_even_for_slow_replies():
     await h.stop()
 
 
+async def test_fillers_are_off_by_default_even_for_slow_replies():
+    settings = make_settings(**FAST_VAD)  # no ACK_ENABLED override: must default to off
+    assert settings.ack_enabled is False and "ack=off" in settings.describe()
+    phrases = FakePhrases(ack=clip(TAG_ACK, 0.2), filler=clip(TAG_FILLER, 0.2))
+    tts = FakeTTS(seconds=0.2, tags={GREETING_TEXT: TAG_GREETING, "Slow answer, sir.": TAG_REPLY})
+    brain = FakeBrain(transcripts=["status"], replies=["Slow answer, sir."], reply_delay=0.4)
+    h = Harness(settings, brain, tts, phrases)
+    await h.start()
+    assert await h.wait_listening()
+    assert await wait_until(lambda: TAG_GREETING in h.tags(), 3.0)
+    h.runs.clear()
+    await h.say(speech(0.3))
+    assert await wait_until(lambda: TAG_REPLY in h.tags(), 4.0)
+    assert h.tags() == [TAG_REPLY]
+    assert TAG_ACK not in h.tags() and TAG_FILLER not in h.tags()
+    assert tts.calls == [GREETING_TEXT, "Slow answer, sir."]
+    await h.stop()
+
+
 async def test_brain_error_speaks_apology_and_keeps_call_alive():
     settings = fast_settings()
     apology = "My apologies, sir, I am having trouble reaching my services at the moment."

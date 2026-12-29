@@ -21,6 +21,8 @@ def test_settings_from_env_defaults():
     assert settings.groq_stt_model == "whisper-large-v3-turbo"
     assert settings.http_port == 8080
     assert settings.vad_silence_ms == 400
+    assert settings.ack_enabled is False
+    assert "ack=off" in settings.describe()
     assert settings.ack_delay_s == pytest.approx(0.25)
     assert settings.filler_delay_s == pytest.approx(1.1)
     assert settings.greeting == GREETING_TEXT == "JARVIS here, sir. How may I help?"
@@ -58,6 +60,12 @@ def test_invalid_values_raise():
         make_settings(PC_BRIDGE_URL="ftp://laptop/bridge")
     with pytest.raises(ConfigError):
         make_settings(BARGE_IN="maybe")
+
+
+def test_ack_can_be_enabled_explicitly():
+    settings = make_settings(ACK_ENABLED="true")
+    assert settings.ack_enabled is True
+    assert "ack=on" in settings.describe()
 
 
 def test_describe_and_repr_do_not_leak_secrets():
