@@ -10,7 +10,7 @@ import sys
 import httpx
 import uvicorn
 
-from . import __version__
+from . import __version__, memory
 from .agent import CallSession
 from .brain import JarvisBrain
 from .config import ConfigError, Settings, load_settings
@@ -40,6 +40,15 @@ async def run(settings: Settings) -> None:
         data_dir.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
         logger.warning("Data directory %s is not writable (%s); phrase cache will stay in memory.", data_dir, exc)
+
+    # One-time repair: replace any memory saved with the old "Rilman" mishearing of the caller's name.
+    try:
+        replaced = memory.replace_legacy_name_memories()
+    except Exception:
+        logger.exception("Long-term memory startup cleanup failed; continuing without it")
+    else:
+        if replaced:
+            logger.info("Replaced %d legacy memory fact(s) mentioning 'Rilman' with the canonical name fact", replaced)
 
     http = httpx.AsyncClient(timeout=httpx.Timeout(60.0, connect=10.0))
     brain = JarvisBrain(

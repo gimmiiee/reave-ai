@@ -7,7 +7,7 @@ A small, Docker-ready Python service that turns JARVIS into a real phone caller.
 - You can also call the JARVIS account from Linphone and it answers and greets you.
 - Speech-to-text and the conversation use **Groq** (Whisper `whisper-large-v3-turbo` + `openai/gpt-oss-20b`); the voice is **Fish Audio** (`s3-pro-free`). Both APIs are called over plain HTTPS, so the container needs no microphone, sound card or PulseAudio.
 - Tools the model can use in real time: `get_weather` (Open-Meteo, Islamabad), `pc_command` (forwards a command to your Windows laptop's Local PC Bridge, the same bridge the PWA uses), `get_current_time` (date and time in Pakistan, PKT), `web_search` (live web results via `ddgs`), `remember_fact` and `forget_fact`.
-- **Persistent memory:** facts the caller asks JARVIS to remember are stored in a small SQLite database at `data/memory.db` (the `jarvis-data` volume in Docker). They are injected into the system prompt at the start of every call.
+- **Persistent memory:** facts the caller asks JARVIS to remember are stored in a small SQLite database at `data/memory.db` (the `jarvis-data` volume in Docker). They are injected into the system prompt at the start of every call. On startup any old memory mentioning the "Rilman" mishearing is replaced with "The user's name is spelled Ghilman and pronounced Ghilmaan."
 
 Everything runs headless: SIP/RTP goes through PJSIP (pjsua2) with a null sound device, and audio is bridged directly as 16 kHz mono PCM.
 
@@ -155,7 +155,8 @@ Add an **HTTP Request** node:
 
 1. **Inbound (you call JARVIS):** the call is answered immediately, JARVIS speaks `GREETING` (`JARVIS here, sir. How may I help?`) from the startup phrase cache, so answering never waits for a live Fish Audio request. A second simultaneous call gets "486 Busy Here".
 2. **Outbound (`POST /call`):** JARVIS speaks `message` as soon as you answer.
-3. **Listening:** voice activity detection cuts an utterance after about `VAD_SILENCE_MS` (750 ms) of silence, so mid-sentence pauses are not treated as the end of a turn. The PCM is sent to Groq Whisper.
+3. **Listening:** voice activity detection cuts an utterance after about `VAD_SILENCE_MS` (750 ms) of silence, so mid-sentence pauses are not treated as the end of a turn. The PCM is sent to Groq Whisper with a `prompt` name hint (`Caller name is Ghilman (pronounced Ghilmaan). Assistant name is JARVIS.`) so "Ghilman" is not misheard.
+   - In speech JARVIS calls the caller "Ghilmaan" (natural pronunciation) and only spells out "G-H-I-L-M-A-N" when asked. When a remembered fact changes, he calls `forget_fact` on the old value and `remember_fact` with the new one, then confirms in one short sentence.
 4. **Thinking:** the LLM may call tools in real time - `get_weather`, `pc_command`, `get_current_time`, `web_search`, `remember_fact` or `forget_fact` - for up to 3 tool rounds per turn, then answers in plain prose. JARVIS waits quietly and goes straight into the actual reply. Optionally set `ACK_ENABLED=true` and, if thinking takes longer than `ACK_DELAY_MS` / `FILLER_DELAY_MS`, he plays two pre-rendered phrases ("Yes, sir." then "One moment, sir.") from the cache in `/app/data` so the line never goes quiet.
 5. **Speaking:** the reply (1-2 short sentences) is cleaned so no markdown, URLs or raw JSON can be spoken, then synthesised by Fish Audio, converted to 16 kHz PCM by ffmpeg and streamed into the call.
 6. **Barge-in:** if you start talking while JARVIS is speaking (600 ms of speech), playback stops and what you said is treated as the next question.

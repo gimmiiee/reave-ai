@@ -23,6 +23,9 @@ GEOCODE_URL = "https://geocoding-api.open-meteo.com/v1/search"
 
 ISLAMABAD_LAT = 33.6844
 ISLAMABAD_LON = 73.0479
+
+# Bias Whisper towards the caller's and assistant's names so "Ghilman" is not misheard.
+WHISPER_PROMPT = "Caller name is Ghilman (pronounced Ghilmaan). Assistant name is JARVIS."
 MAX_REPLY_CHARS = 700
 MAX_TOOL_ROUNDS = 3  # tool-calling rounds per turn; one final plain-answer round follows
 
@@ -61,6 +64,13 @@ HOW YOU SPEAK
 - Be honest when something fails or is unknown. Never pretend an action succeeded.
 - Never read out web addresses or long technical strings unless the caller asks for them.
 
+CALLER AND NAMES
+- The caller's name is Ghilman: it is spelled G-h-i-l-m-a-n. Speech recognition may garble it into things like "Rilman" or "Vilma"; always treat those as your caller's name, Ghilman.
+- When the caller asks you to spell their name, spell it letter by letter as "G-H-I-L-M-A-N".
+- When saying the caller's name out loud in normal conversation, write it phonetically as "Ghilmaan" so the text-to-speech voice pronounces it naturally. Never spell it letter by letter unless the caller explicitly asks you to spell it.
+- Whenever the caller corrects, updates or changes a previously remembered fact (for example their name), ALWAYS call forget_fact on the old value and remember_fact with the new value before you reply.
+- Whenever you call a tool to update memory, confirm briefly in one short sentence, for example "Noted, Ghilmaan; I shall remember that."
+
 TOOLS - USE THEM WHENEVER THEY APPLY
 1. get_weather
    - For any question about current weather, temperature, humidity, wind or conditions, call get_weather first; never guess.
@@ -77,6 +87,7 @@ TOOLS - USE THEM WHENEVER THEY APPLY
    - Use for recent events, live facts, prices, sports results or anything else you are unsure about. Give a short, focused query, then summarise what matters in one or two spoken sentences. If the search failed or found nothing, say so briefly and honestly.
 5. remember_fact
    - Use when the caller asks you to remember something, or shares a lasting fact or preference that would matter on a future call, such as names, birthdays, favourite things or recurring details. Store one short, self-contained sentence.
+   - When the caller corrects or updates something already remembered, first call forget_fact on the old value, then remember_fact with the new value before replying.
 6. forget_fact
    - Use when the caller asks you to forget something. Pass a keyword from the fact or its number. If nothing matches, say you had nothing on file for that.
 - Tool results are raw data for you and are never lines to read aloud: never speak URLs, JSON, result keys, code or markdown. Turn what you learn into plain, natural spoken sentences.
@@ -361,7 +372,12 @@ class JarvisBrain:
     async def transcribe(self, pcm: bytes) -> str:
         """Transcribe 16 kHz mono s16le PCM with Groq Whisper."""
         wav = pcm_to_wav(pcm)
-        data = {"model": self.stt_model, "response_format": "json", "temperature": "0"}
+        data = {
+            "model": self.stt_model,
+            "response_format": "json",
+            "temperature": "0",
+            "prompt": WHISPER_PROMPT,
+        }
         if self.stt_language:
             data["language"] = self.stt_language
         response = await self._post(

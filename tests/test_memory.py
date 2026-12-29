@@ -137,3 +137,62 @@ def test_memories_persist_across_connections(tmp_path):
     assert [row["fact"] for row in memory.list_memories(db_path=path)] == ["Persisted fact."]
     with sqlite3.connect(path) as conn:
         assert conn.execute("SELECT COUNT(*) FROM memories").fetchone()[0] == 1
+
+
+# --------------------------------------------------------------------------- startup cleanup
+def test_replace_legacy_name_memory_replaces_rilman_fact(tmp_path):
+    path = db(tmp_path)
+    memory.save_memory("The caller's name is Rilman.", db_path=path)
+    memory.save_memory("The caller likes mangoes.", db_path=path)
+
+    assert memory.replace_legacy_name_memories(db_path=path) == 1
+    facts = [row["fact"] for row in memory.list_memories(db_path=path)]
+    assert facts == [
+        "The caller likes mangoes.",
+        "The user's name is spelled Ghilman and pronounced Ghilmaan.",
+    ]
+    assert memory.CANONICAL_NAME_FACT == "The user's name is spelled Ghilman and pronounced Ghilmaan."
+    assert memory.format_memories_for_prompt(db_path=path).count("Rilman") == 0
+
+
+def test_replace_legacy_name_memory_is_case_insensitive_and_collapses_duplicates(tmp_path):
+    path = db(tmp_path)
+    memory.save_memory("Caller: rilman", db_path=path)
+    memory.save_memory("My name is RILMAN, not Vilma.", db_path=path)
+    memory.save_memory("The caller's birthday is in March.", db_path=path)
+
+    assert memory.replace_legacy_name_memories(db_path=path) == 2
+    facts = [row["fact"] for row in memory.list_memories(db_path=path)]
+    assert facts == [
+        "The caller's birthday is in March.",
+        memory.CANONICAL_NAME_FACT,
+    ]
+    # Running again is a no-op: the canonical fact is not duplicated.
+    assert memory.replace_legacy_name_memories(db_path=path) == 0
+    assert [row["fact"] for row in memory.list_memories(db_path=path)] == facts
+
+
+def test_replace_legacy_name_memory_keeps_existing_canonical_fact(tmp_path):
+    path = db(tmp_path)
+    memory.save_memory(memory.CANONICAL_NAME_FACT, db_path=path)
+    memory.save_memory("Rilman works night shifts.", db_path=path)
+
+    assert memory.replace_legacy_name_memories(db_path=path) == 1
+    assert [row["fact"] for row in memory.list_memories(db_path=path)] == [memory.CANONICAL_NAME_FACT]
+
+
+def test_replace_legacy_name_memory_noop_cases(tmp_path, monkeypatch):
+    path = tmp_path / "missing" / "memory.db"
+    assert memory.replace_legacy_name_memories(db_path=path) == 0
+    assert not path.exists()  # a fresh install is not given a database just for the check
+
+    clean = db(tmp_path)
+    memory.save_memory("Nothing to fix here.", db_path=clean)
+    assert memory.replace_legacy_name_memories(db_path=clean) == 0
+    assert [row["fact"] for row in memory.list_memories(db_path=clean)] == ["Nothing to fix here."]
+
+    # Also works through the configured default path (MEMORY_DB_PATH).
+    monkeypatch.setenv("MEMORY_DB_PATH", str(tmp_path / "env.db"))
+    memory.save_memory("Old note: Rilman called.", db_path=tmp_path / "env.db")
+    assert memory.replace_legacy_name_memories() == 1
+    assert [row["fact"] for row in memory.list_memories()] == [memory.CANONICAL_NAME_FACT]

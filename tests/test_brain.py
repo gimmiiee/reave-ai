@@ -13,6 +13,7 @@ from app.brain import (
     ISLAMABAD_LON,
     MAX_TOOL_ROUNDS,
     SYSTEM_PROMPT,
+    WHISPER_PROMPT,
     JarvisBrain,
     clean_reply,
     normalize_pc_command,
@@ -112,6 +113,10 @@ async def test_transcribe_uploads_wav_to_groq():
     assert seen["content_type"].startswith("multipart/form-data")
     assert b"whisper-large-v3-turbo" in seen["body"]
     assert b"RIFF" in seen["body"]
+    # The name hint is sent as the multipart "prompt" field so Whisper stops mangling "Ghilman".
+    assert b'name="prompt"' in seen["body"]
+    assert b"Caller name is Ghilman (pronounced Ghilmaan). Assistant name is JARVIS." in seen["body"]
+    assert WHISPER_PROMPT == "Caller name is Ghilman (pronounced Ghilmaan). Assistant name is JARVIS."
 
 
 async def test_transcribe_error_maps_to_brain_error():
@@ -522,3 +527,19 @@ def test_system_prompt_describes_all_six_tools():
     for name in ("get_weather", "pc_command", "get_current_time", "web_search", "remember_fact", "forget_fact"):
         assert name in prompt
     assert "never speak URLs, JSON, result keys, code or markdown" in prompt
+
+
+def test_system_prompt_has_caller_name_and_memory_update_rules():
+    prompt = " ".join(SYSTEM_PROMPT.split())
+    # Spelling for when the caller explicitly asks; phonetic spelling for normal TTS output.
+    assert "spelled G-h-i-l-m-a-n" in prompt
+    assert 'spell it letter by letter as "G-H-I-L-M-A-N"' in prompt
+    assert 'write it phonetically as "Ghilmaan"' in prompt
+    assert "Never spell it letter by letter unless the caller explicitly asks" in prompt
+    assert "Rilman" in prompt and "Vilma" in prompt  # garbled STT variants map to Ghilman
+    # Correcting a remembered fact: forget the old value, remember the new one, then confirm briefly.
+    assert (
+        "ALWAYS call forget_fact on the old value and remember_fact with the new value before you reply"
+        in prompt
+    )
+    assert "confirm briefly in one short sentence" in prompt

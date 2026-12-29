@@ -159,7 +159,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "remember_fact",
-            "description": "Save a lasting fact about the caller to long-term memory so it is available on future calls. Use when the caller asks you to remember something or shares a durable detail such as a name, birthday, preference or routine.",
+            "description": "Save a lasting fact about the caller to long-term memory so it is available on future calls. Use when the caller asks you to remember something or shares a durable detail such as a name, birthday, preference or routine. To change a remembered fact, first call forget_fact on the old value, then call remember_fact with the new value.",
             "parameters": {
                 "type": "object",
                 "properties": {

@@ -133,3 +133,45 @@ def format_memories_for_prompt(
         + "\n".join(lines)
         + "\nUse these naturally only when relevant; never recite the list."
     )
+
+
+# --------------------------------------------------------------------------- startup cleanup
+LEGACY_NAME_FRAGMENT = "Rilman"  # how Whisper used to mishear the caller's name
+CANONICAL_NAME_FACT = "The user's name is spelled Ghilman and pronounced Ghilmaan."
+
+
+def replace_legacy_name_memories(
+    old_fragment: str = LEGACY_NAME_FRAGMENT,
+    new_fact: str = CANONICAL_NAME_FACT,
+    *,
+    db_path: str | os.PathLike[str] | None = None,
+) -> int:
+    """One-time startup repair: replace any fact containing "Rilman" (case-insensitive).
+
+    Every matching row is removed and a single canonical name fact is stored in its place (unless
+    an identical fact is already there). A missing database is left alone. Returns the number of
+    legacy rows removed, so callers can log only when something actually changed.
+    """
+    path = _resolve(db_path)
+    if not path.exists():
+        return 0  # nothing stored yet: do not create a database just to check
+    needle = " ".join(str(old_fragment or "").split())
+    replacement = _clean(new_fact)
+    if not needle or not replacement:
+        return 0
+    pattern = _like_pattern(needle)
+    with _write_lock, closing(_connect(path)) as conn:
+        rows = conn.execute("SELECT id FROM memories WHERE fact LIKE ? ESCAPE '\\'", (pattern,)).fetchall()
+        if not rows:
+            return 0
+        conn.execute("DELETE FROM memories WHERE fact LIKE ? ESCAPE '\\'", (pattern,))
+        existing = conn.execute(
+            "SELECT id FROM memories WHERE fact = ? COLLATE NOCASE LIMIT 1", (replacement,)
+        ).fetchone()
+        if existing is None:
+            conn.execute(
+                "INSERT INTO memories (fact, created_at) VALUES (?, ?)",
+                (replacement, datetime.now(timezone.utc).isoformat(timespec="seconds")),
+            )
+        conn.commit()
+        return len(rows)
