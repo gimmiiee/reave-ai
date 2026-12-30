@@ -77,6 +77,9 @@ EMAIL_ACCOUNTS_JSON=[{"name":"Work","imap_host":"imap.example.com","smtp_host":"
 # Separate Groq key/model for email triage only. Both fall back to GROQ_API_KEY / GROQ_CHAT_MODEL.
 GROQ_EMAIL_API_KEY=gsk_...
 GROQ_EMAIL_MODEL=openai/gpt-oss-20b
+
+# Chat models tried in order when GROQ_CHAT_MODEL hits a 429 rate limit (blank disables fallback).
+GROQ_FALLBACK_MODELS=openai/gpt-oss-120b,qwen/qwen3.8-27b
 ```
 
 ### Google Calendar (optional)
@@ -193,7 +196,7 @@ History keeps the last `MAX_HISTORY_MESSAGES` (12) messages per call. The only t
 
 ### Groq rate limits
 
-Every Groq request (speech recognition, chat and the reminder or email opener) goes through one wrapper that retries a 429 rate limit up to twice, waiting 2.0 seconds and then 3.5 seconds so Groq's per-minute window can clear (server errors and network blips get a single shorter 0.8 second pause). If the request is still rate-limited after the second retry, it gives up politely: a chat turn speaks the short apology, and a reminder or email call falls back to its plain opener. To stay under Groq's free-tier tokens-per-minute limit, the prompt also keeps recent history lean: only the last `MAX_HISTORY_MESSAGES` (12, down from 16) messages of the call are sent on each turn. Email triage (the background watcher and `check_emails`) authenticates with `GROQ_EMAIL_API_KEY` and `GROQ_EMAIL_MODEL` when set, falling back to `GROQ_API_KEY` and `GROQ_CHAT_MODEL`; giving triage its own key keeps background email checks on a separate Groq quota from live calls. Background email triage calls Groq directly without the retry. If that request fails or the answer is unreadable (for example a 429), nothing is recorded for that email: it stays unseen, the watcher skips the rest of that poll and retries on its next 5-minute pass, so an important email is never lost to a transient rate limit. During a live call, `check_emails` also limits itself to at most 3 new emails triaged with a 0.8 second pause between requests, leaving the rest unseen for the background watcher, so it does not compete with the voice conversation for the same per-minute quota.
+Every Groq request (speech recognition, chat and the reminder or email opener) goes through one wrapper. For chat completions the wrapper walks the model chain `[GROQ_CHAT_MODEL, *GROQ_FALLBACK_MODELS]` (the fallbacks default to `openai/gpt-oss-120b,qwen/qwen3.8-27b`; duplicates and the primary model are skipped): a 429 rate limit immediately tries the next model with no multi-second pause and logs the switch, for example `Groq rate limit (429) on openai/gpt-oss-20b; falling back to openai/gpt-oss-120b`. Only when **every** model in the chain is rate-limited does it wait and retry the chain, up to twice, waiting 2.0 seconds and then 3.5 seconds so Groq's per-minute window can clear (speech recognition has no model chain and simply retries the same way; server errors and network blips get a single shorter 0.8 second pause). If the request is still rate-limited after the second retry, it gives up politely: a chat turn speaks the short apology, and a reminder or email call falls back to its plain opener. To stay under Groq's free-tier tokens-per-minute limit, the prompt also keeps recent history lean: only the last `MAX_HISTORY_MESSAGES` (12, down from 16) messages of the call are sent on each turn. Email triage (the background watcher and `check_emails`) authenticates with `GROQ_EMAIL_API_KEY` and `GROQ_EMAIL_MODEL` when set, falling back to `GROQ_API_KEY` and `GROQ_CHAT_MODEL`; giving triage its own key keeps background email checks on a separate Groq quota from live calls. Background email triage calls Groq directly without the retry. If that request fails or the answer is unreadable (for example a 429), nothing is recorded for that email: it stays unseen, the watcher skips the rest of that poll and retries on its next 5-minute pass, so an important email is never lost to a transient rate limit. During a live call, `check_emails` also limits itself to at most 3 new emails triaged with a 0.8 second pause between requests, leaving the rest unseen for the background watcher, so it does not compete with the voice conversation for the same per-minute quota.
 
 ## 7. Proactive reminders
 
@@ -293,7 +296,8 @@ Email triage (both the background watcher and `check_emails`) uses `GROQ_EMAIL_A
 | `SIP_PORT` / `SIP_REGISTRAR_URI` | 0 / auto | Only override if your provider is different |
 | `SIP_TLS_VERIFY` | `true` | Keep on unless debugging |
 | `GROQ_API_KEY` | - | Required |
-| `GROQ_CHAT_MODEL` | `openai/gpt-oss-20b` | |
+| `GROQ_CHAT_MODEL` | `openai/gpt-oss-20b` | Primary model for live replies, reminder/email openers |
+| `GROQ_FALLBACK_MODELS` | `openai/gpt-oss-120b,qwen/qwen3.8-27b` | Comma-separated chat models tried in order on a 429 (live conversation brain only). Duplicates and the primary model are dropped; blank disables model fallback |
 | `GROQ_STT_MODEL` | `whisper-large-v3-turbo` | |
 | `GROQ_EMAIL_API_KEY` | unset (falls back to `GROQ_API_KEY`) | Optional; separate Groq key for email triage only |
 | `GROQ_EMAIL_MODEL` | unset (falls back to `GROQ_CHAT_MODEL`) | Optional; Groq model for email triage only |

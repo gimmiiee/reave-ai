@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from datetime import datetime, timedelta, timezone
 
 import httpx
@@ -19,6 +20,7 @@ from app.brain import (
     SYSTEM_PROMPT,
     WHISPER_PROMPT,
     JarvisBrain,
+    build_model_chain,
     clean_reply,
     normalize_pc_command,
     reminder_fallback_opener,
@@ -406,6 +408,237 @@ async def test_reply_rate_limit_three_times_raises_brain_error(monkeypatch):
     assert sleeps == [2.0, 3.5]
     assert "rate" in str(info.value).lower()
     assert info.value.spoken
+
+
+# --------------------------------------------------------------------------- chat model fallback on 429
+def test_build_model_chain_dedupes_and_excludes_the_primary():
+    assert build_model_chain("openai/gpt-oss-20b") == ["openai/gpt-oss-20b"]
+    assert build_model_chain("openai/gpt-oss-20b", []) == ["openai/gpt-oss-20b"]
+    assert build_model_chain(
+        "openai/gpt-oss-20b", [" openai/gpt-oss-120b ", "openai/gpt-oss-20b", "qwen/qwen3.8-27b", "", "openai/gpt-oss-120b", None],
+    ) == ["openai/gpt-oss-20b", "openai/gpt-oss-120b", "qwen/qwen3.8-27b"]
+    # The JarvisBrain constructor applies the same normalisation.
+    brain = make_brain(lambda request: chat_response("x"), fallback_models=["openai/gpt-oss-20b", "m2", "m2", " "])
+    assert brain.model_chain == ["openai/gpt-oss-20b", "m2"]
+    assert brain.fallback_models == ["m2"]
+    assert make_brain(lambda request: chat_response("x")).model_chain == ["openai/gpt-oss-20b"]
+
+
+async def test_reply_rate_limit_switches_to_fallback_model_immediately_and_keeps_tool_calls(monkeypatch, caplog):
+    seen: list[dict] = []
+    sleeps: list[float] = []
+    fallback_calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal fallback_calls
+        if not request.url.path.endswith("/chat/completions"):
+            assert str(request.url).startswith(WEATHER_URL)
+            return weather_payload()
+        payload = json.loads(request.content)
+        seen.append(payload)
+        if payload["model"] == "openai/gpt-oss-20b":
+            return httpx.Response(429, json={"error": {"message": "Rate limit reached for model openai/gpt-oss-20b"}})
+        fallback_calls += 1
+        if fallback_calls == 1:
+            return chat_response(None, [tool_call("get_weather", {"location": "Islamabad"})])
+        return chat_response("It is twenty-four degrees and mainly clear in Islamabad, sir.")
+
+    import app.brain as brain_module
+
+    async def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+
+    monkeypatch.setattr(brain_module.asyncio, "sleep", fake_sleep)
+    brain = make_brain(handler, fallback_models=["openai/gpt-oss-120b", "qwen/qwen3.8-27b"])
+    assert brain.model_chain == ["openai/gpt-oss-20b", "openai/gpt-oss-120b", "qwen/qwen3.8-27b"]
+    history = [{"role": "user", "content": "hello"}, {"role": "assistant", "content": "Good evening, sir."}]
+    with caplog.at_level(logging.WARNING, logger="jarvis.brain"):
+        reply = await brain.reply(history, "what is the weather in Islamabad?")
+
+    assert reply == "It is twenty-four degrees and mainly clear in Islamabad, sir."
+    assert sleeps == []  # the fallback model was tried immediately, with no multi-second wait
+    assert [payload["model"] for payload in seen] == [
+        "openai/gpt-oss-20b", "openai/gpt-oss-120b", "openai/gpt-oss-20b", "openai/gpt-oss-120b",
+    ]
+    first_primary, first_fallback, second_primary, second_fallback = seen
+    # Only the model changes on a fallback: tools, prompt, history and sampling settings are identical.
+    assert {k: v for k, v in first_primary.items() if k != "model"} == {
+        k: v for k, v in first_fallback.items() if k != "model"
+    }
+    assert first_fallback["tool_choice"] == "auto" and first_fallback["tools"]
+    assert first_fallback["temperature"] == 0.55 and first_fallback["max_tokens"] == 450
+    assert first_fallback["messages"][0]["role"] == "system"
+    assert [m["content"] for m in first_fallback["messages"][1:]] == [
+        "hello", "Good evening, sir.", "what is the weather in Islamabad?",
+    ]
+    # The tool call returned by the fallback model was executed, and the next round carries the result.
+    assert second_primary["messages"][-2]["role"] == "assistant"
+    assert second_primary["messages"][-2]["tool_calls"][0]["id"] == "call_1"
+    assert second_primary["messages"][-2]["tool_calls"][0]["function"]["name"] == "get_weather"
+    assert second_primary["messages"][-1]["role"] == "tool" and second_primary["messages"][-1]["name"] == "get_weather"
+    result = json.loads(second_primary["messages"][-1]["content"])
+    assert result["ok"] is True and result["temperature_c"] == 24.4 and result["condition"] == "mainly clear skies"
+    assert second_fallback["messages"] == second_primary["messages"]
+    # Each switch is logged with the old and new model names.
+    switch_logs = [record.getMessage() for record in caplog.records if "falling back" in record.getMessage()]
+    assert len(switch_logs) == 2
+    assert all(
+        "Groq rate limit (429) on openai/gpt-oss-20b; falling back to openai/gpt-oss-120b" in line
+        for line in switch_logs
+    )
+
+
+async def test_reply_rate_limit_walks_the_whole_chain_before_sleeping(monkeypatch, caplog):
+    seen_models: list[str] = []
+    sleeps: list[float] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        model = json.loads(request.content)["model"]
+        seen_models.append(model)
+        # First pass: every model is rate-limited. Second pass: the last fallback answers.
+        if model == "qwen/qwen3.8-27b" and len(seen_models) > 3:
+            return chat_response("Back on the fallback model, sir.")
+        return httpx.Response(429, json={"error": {"message": "Rate limit reached"}})
+
+    import app.brain as brain_module
+
+    async def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+
+    monkeypatch.setattr(brain_module.asyncio, "sleep", fake_sleep)
+    brain = make_brain(handler, fallback_models=["openai/gpt-oss-120b", "qwen/qwen3.8-27b"])
+    with caplog.at_level(logging.WARNING, logger="jarvis.brain"):
+        reply = await brain.reply([], "hello")
+    assert reply == "Back on the fallback model, sir."
+    chain = ["openai/gpt-oss-20b", "openai/gpt-oss-120b", "qwen/qwen3.8-27b"]
+    assert seen_models == chain + chain
+    assert sleeps == [2.0]  # one wait after all three models were rate-limited, then the chain restarts
+    messages = [record.getMessage() for record in caplog.records]
+    assert "Groq rate limit (429) on openai/gpt-oss-20b; falling back to openai/gpt-oss-120b (the conversation)" in messages
+    assert "Groq rate limit (429) on openai/gpt-oss-120b; falling back to qwen/qwen3.8-27b (the conversation)" in messages
+    assert sum("retry 1 of 2 in 2.0 s" in message for message in messages) == 1
+
+
+async def test_reply_falls_through_the_whole_chain_before_sleeping_and_gives_up_with_the_existing_error(monkeypatch, caplog):
+    seen_models: list[str] = []
+    sleeps: list[float] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_models.append(json.loads(request.content)["model"])
+        return httpx.Response(429, json={"error": {"message": "Rate limit reached"}})
+
+    import app.brain as brain_module
+
+    async def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+
+    monkeypatch.setattr(brain_module.asyncio, "sleep", fake_sleep)
+    brain = make_brain(handler, fallback_models=["openai/gpt-oss-120b", "qwen/qwen3.8-27b"])
+    from app.brain import BrainError
+
+    with caplog.at_level(logging.WARNING, logger="jarvis.brain"):
+        with pytest.raises(BrainError) as info:
+            await brain.reply([], "hello")
+
+    chain = ["openai/gpt-oss-20b", "openai/gpt-oss-120b", "qwen/qwen3.8-27b"]
+    # Every pass tries all three models before any sleep: 3 models x 3 passes (initial + two retries).
+    assert seen_models == chain * 3
+    assert sleeps == [2.0, 3.5]
+    assert "rate" in str(info.value).lower()
+    assert info.value.spoken
+    messages = [record.getMessage() for record in caplog.records]
+    assert sum("retry 1 of 2 in 2.0 s" in message and "all 3 models" in message for message in messages) == 1
+    assert sum("retry 2 of 2 in 3.5 s" in message and "all 3 models" in message for message in messages) == 1
+
+
+async def test_non_rate_limit_errors_never_switch_models(monkeypatch):
+    seen_models: list[str] = []
+    sleeps: list[float] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_models.append(json.loads(request.content)["model"])
+        if len(seen_models) == 1:
+            return httpx.Response(503, json={"error": {"message": "overloaded"}})
+        return chat_response("Back online, sir.")
+
+    import app.brain as brain_module
+
+    async def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+
+    monkeypatch.setattr(brain_module.asyncio, "sleep", fake_sleep)
+    brain = make_brain(handler, fallback_models=["openai/gpt-oss-120b", "qwen/qwen3.8-27b"])
+    assert await brain.reply([], "hello") == "Back online, sir."
+    assert seen_models == ["openai/gpt-oss-20b", "openai/gpt-oss-20b"]  # short retry stays on the primary
+    assert sleeps == [0.8]
+
+    # A non-retryable client error fails immediately and never touches a fallback.
+    seen_models.clear()
+    sleeps.clear()
+
+    def unauthorized(request: httpx.Request) -> httpx.Response:
+        seen_models.append(json.loads(request.content)["model"])
+        return httpx.Response(401, json={"error": {"message": "Invalid API Key"}})
+
+    brain = make_brain(unauthorized, fallback_models=["openai/gpt-oss-120b"])
+    with pytest.raises(brain_module.BrainError):
+        await brain.reply([], "hello")
+    assert seen_models == ["openai/gpt-oss-20b"]
+    assert sleeps == []
+
+
+async def test_reminder_opener_uses_fallback_model_on_rate_limit_without_waiting(monkeypatch, caplog):
+    seen_models: list[str] = []
+    sleeps: list[float] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        model = json.loads(request.content)["model"]
+        seen_models.append(model)
+        if model == "openai/gpt-oss-20b":
+            return httpx.Response(429, json={"error": {"message": "Rate limit reached"}})
+        return chat_response("Just a quick nudge, sir: take your medicine.")
+
+    import app.brain as brain_module
+
+    async def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+
+    monkeypatch.setattr(brain_module.asyncio, "sleep", fake_sleep)
+    brain = make_brain(handler, fallback_models=["openai/gpt-oss-120b"])
+    with caplog.at_level(logging.WARNING, logger="jarvis.brain"):
+        opener = await brain.compose_reminder_opener("take your medicine", now=REMINDER_NOW)
+    assert opener == "Just a quick nudge, sir: take your medicine."
+    assert seen_models == ["openai/gpt-oss-20b", "openai/gpt-oss-120b"]
+    assert sleeps == []
+    assert any(
+        "Groq rate limit (429) on openai/gpt-oss-20b; falling back to openai/gpt-oss-120b" in record.getMessage()
+        for record in caplog.records
+    )
+
+
+async def test_transcription_has_no_model_fallback_chain(monkeypatch, caplog):
+    calls = []
+    sleeps: list[float] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        if len(calls) == 1:
+            return httpx.Response(429, json={"error": {"message": "Rate limit reached"}})
+        return httpx.Response(200, json={"text": "hello jarvis"})
+
+    import app.brain as brain_module
+
+    async def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+
+    monkeypatch.setattr(brain_module.asyncio, "sleep", fake_sleep)
+    brain = make_brain(handler, fallback_models=["openai/gpt-oss-120b", "qwen/qwen3.8-27b"])
+    with caplog.at_level(logging.WARNING, logger="jarvis.brain"):
+        assert await brain.transcribe(b"\x00\x00" * 160) == "hello jarvis"
+    # Speech recognition has no fallback model: it waits and retries the same request, and never logs a switch.
+    assert len(calls) == 2
+    assert sleeps == [2.0]
+    assert not any("falling back" in record.getMessage() for record in caplog.records)
 
 
 async def test_reply_empty_answer_raises():

@@ -70,6 +70,42 @@ def test_email_triage_groq_credentials_can_be_separate_or_fall_back():
     assert "gsk_email" not in repr(separate)
 
 
+def test_groq_fallback_models_default_parsing_and_dedupe():
+    # Unset uses the built-in fallback list.
+    assert make_settings().groq_fallback_models == ["openai/gpt-oss-120b", "qwen/qwen3.8-27b"]
+    assert "fallback_models=openai/gpt-oss-120b,qwen/qwen3.8-27b" in make_settings().describe()
+
+    # Custom list: whitespace and blank entries are dropped, duplicates collapse (first wins),
+    # and the primary chat model is excluded wherever it appears.
+    custom = make_settings(
+        GROQ_CHAT_MODEL="openai/gpt-oss-20b",
+        GROQ_FALLBACK_MODELS=" openai/gpt-oss-120b , openai/gpt-oss-20b,  qwen/qwen3.8-27b ,, openai/gpt-oss-120b ",
+    )
+    assert custom.groq_chat_model == "openai/gpt-oss-20b"
+    assert custom.groq_fallback_models == ["openai/gpt-oss-120b", "qwen/qwen3.8-27b"]
+
+    # A custom primary is excluded from the default fallbacks too.
+    custom_primary = make_settings(GROQ_CHAT_MODEL="openai/gpt-oss-120b")
+    assert custom_primary.groq_fallback_models == ["qwen/qwen3.8-27b"]
+
+    # A list made only of the primary model (and blanks) yields no fallbacks.
+    only_primary = make_settings(GROQ_CHAT_MODEL="qwen/qwen3.8-27b", GROQ_FALLBACK_MODELS="qwen/qwen3.8-27b, ,")
+    assert only_primary.groq_fallback_models == []
+
+    # An explicitly blank value disables model fallback; unset still uses the defaults.
+    for blank in ("", "   "):
+        disabled = make_settings(GROQ_FALLBACK_MODELS=blank)
+        assert disabled.groq_fallback_models == []
+        assert "fallback_models=none" in disabled.describe()
+
+    # The fallback list belongs to the live brain only: email triage keeps its own model settings.
+    separate = make_settings(GROQ_FALLBACK_MODELS="openai/gpt-oss-120b", GROQ_EMAIL_MODEL="qwen/qwen3.8-27b")
+    assert separate.groq_chat_model == "openai/gpt-oss-20b"
+    assert separate.groq_fallback_models == ["openai/gpt-oss-120b"]
+    assert separate.groq_email_model == "qwen/qwen3.8-27b"
+    assert make_settings(GROQ_FALLBACK_MODELS="openai/gpt-oss-120b").groq_email_model == "openai/gpt-oss-20b"
+
+
 def test_email_triage_key_is_optional_but_does_not_replace_the_main_groq_key():
     data = env(GROQ_EMAIL_API_KEY="gsk_email")
     data.pop("GROQ_API_KEY")

@@ -56,6 +56,7 @@ async def run(settings: Settings) -> None:
     brain = JarvisBrain(
         groq_api_key=settings.groq_api_key,
         chat_model=settings.groq_chat_model,
+        fallback_models=settings.groq_fallback_models,
         stt_model=settings.groq_stt_model,
         stt_language=settings.stt_language,
         pc_bridge_url=settings.pc_bridge_url,

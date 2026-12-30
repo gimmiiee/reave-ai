@@ -207,9 +207,10 @@ ALL_TOOL_SCHEMAS = [*TOOL_SCHEMAS, *tools.TOOL_SCHEMAS]
 FALLBACK_REPLY = "My apologies, sir, I did not quite catch that."
 UNREACHABLE_REPLY = "My apologies, sir, I am having trouble reaching my services at the moment."
 
-# Retry policy inside the Groq wrapper: a 429 rate limit waits longer each time (up to two
-# retries, 2.0 s then 3.5 s) so Groq's per-minute window can clear; server errors and network
-# blips get one short pause.
+# Retry policy inside the Groq wrapper. Chat completions walk the ordered model chain
+# [chat model, *fallback models] and switch models immediately on a 429 rate limit. Only when
+# every model in the chain is rate-limited does the wrapper wait (up to two retries, 2.0 s then
+# 3.5 s) and try the chain again; server errors and network blips get one short 0.8 s pause.
 RETRY_DELAY_SECONDS = 0.8
 RATE_LIMIT_RETRY_DELAYS = (2.0, 3.5)
 
@@ -244,6 +245,17 @@ def _error_message(response: httpx.Response, limit: int = 200) -> str:
         message = " ".join(text.split())
     message = " ".join(message.split())
     return (message[:limit] + "...") if len(message) > limit else message
+
+
+def build_model_chain(primary: str, fallbacks: list[str] | tuple[str, ...] | None = None) -> list[str]:
+    """Ordered chat-model chain [primary, *fallbacks], dropping blanks, duplicates and the primary."""
+    first = str(primary or "").strip()
+    chain = [first] if first else []
+    for name in fallbacks or ():
+        model = str(name or "").strip()
+        if model and model != first and model not in chain:
+            chain.append(model)
+    return chain
 
 
 def _friendly_groq_error(status: int, detail: str, what: str) -> str:
@@ -415,6 +427,7 @@ class JarvisBrain:
         chat_model: str,
         stt_model: str,
         stt_language: str = "en",
+        fallback_models: list[str] | tuple[str, ...] | None = None,
         pc_bridge_url: str = "",
         pc_bridge_token: str = "",
         pc_bridge_key: str = "",
@@ -427,6 +440,9 @@ class JarvisBrain:
     ) -> None:
         self._groq_api_key = groq_api_key
         self.chat_model = chat_model
+        # Chat completions try these models in order (via model_chain) when Groq answers 429.
+        self.model_chain = build_model_chain(chat_model, fallback_models)
+        self.fallback_models = self.model_chain[1:]
         self.stt_model = stt_model
         self.stt_language = stt_language
         self._pc_bridge_url = pc_bridge_url
@@ -710,12 +726,15 @@ class JarvisBrain:
         files: dict | None = None,
         data: dict | None = None,
     ) -> httpx.Response:
-        """POST to Groq with polite retries before giving up.
+        """POST to Groq with model fallback and polite retries before giving up.
 
-        A 429 rate limit is retried up to twice, waiting RATE_LIMIT_RETRY_DELAYS (2.0 s then
-        3.5 s) so Groq's per-minute window can clear; server errors and network blips get a
-        single shorter 0.8 second pause. Once the retries are used up the BrainError propagates
-        so the caller can fall back to an apology or a plain opener.
+        Chat completions walk self.model_chain ([chat model, *fallback models]): on a 429 rate
+        limit the wrapper logs the switch and immediately tries the next model, with no sleep.
+        Only when every model in the chain is rate-limited does it wait RATE_LIMIT_RETRY_DELAYS
+        (2.0 s then 3.5 s) and try the whole chain again. Server errors and network blips keep
+        the single shorter 0.8 second pause. Calls without a JSON model (speech recognition)
+        have no fallback chain and keep the plain 429 retry. Once the retries are used up the
+        BrainError propagates so the caller can fall back to an apology or a plain opener.
         """
         headers = {
             "Authorization": f"Bearer {self._groq_api_key}",
@@ -725,10 +744,15 @@ class JarvisBrain:
         last_problem = ""
         rate_limit_retries = 0
         short_retry_used = False
+        # Only chat completions carry a model to switch; everything else has a single attempt target.
+        chain: list[str | None] = list(self.model_chain) if (json_body is not None and self.model_chain) else [None]
+        model_index = 0
         while True:
+            model = chain[model_index]
+            body = json_body if model is None or json_body is None else {**json_body, "model": model}
             rate_limited = False
             try:
-                response = await self._client.post(url, headers=headers, json=json_body, files=files, data=data)
+                response = await self._client.post(url, headers=headers, json=body, files=files, data=data)
             except httpx.HTTPError as exc:
                 last_problem = f"Groq is unreachable ({exc.__class__.__name__})."
             else:
@@ -740,14 +764,31 @@ class JarvisBrain:
                 last_problem = _friendly_groq_error(response.status_code, detail, what)
                 rate_limited = response.status_code == 429
             if rate_limited:
+                if model_index + 1 < len(chain):
+                    next_model = chain[model_index + 1]
+                    logger.warning(
+                        "Groq rate limit (429) on %s; falling back to %s (%s)",
+                        model, next_model, what,
+                    )
+                    model_index += 1
+                    continue
+                # Every model in the chain is rate-limited: wait out Groq's window, then start over.
                 if rate_limit_retries >= len(RATE_LIMIT_RETRY_DELAYS):
                     break
                 delay = RATE_LIMIT_RETRY_DELAYS[rate_limit_retries]
                 rate_limit_retries += 1
-                logger.warning(
-                    "Groq rate limit (429) while handling %s; retry %d of %d in %.1f s",
-                    what, rate_limit_retries, len(RATE_LIMIT_RETRY_DELAYS), delay,
-                )
+                model_index = 0
+                if len(chain) > 1:
+                    logger.warning(
+                        "Groq rate limit (429) on all %d models (%s) while handling %s; retry %d of %d in %.1f s",
+                        len(chain), ", ".join(str(name) for name in chain), what,
+                        rate_limit_retries, len(RATE_LIMIT_RETRY_DELAYS), delay,
+                    )
+                else:
+                    logger.warning(
+                        "Groq rate limit (429) while handling %s; retry %d of %d in %.1f s",
+                        what, rate_limit_retries, len(RATE_LIMIT_RETRY_DELAYS), delay,
+                    )
                 await asyncio.sleep(delay)
                 continue
             if short_retry_used:

@@ -21,6 +21,9 @@ FILLER_TEXT = "One moment, sir."
 # Where proactive reminder calls ring when TARGET_SIP_URI is not set.
 DEFAULT_TARGET_SIP_URI = "sip:ghilman@sip.linphone.org"
 
+# Chat models tried in order when the primary GROQ_CHAT_MODEL is rate-limited (HTTP 429).
+DEFAULT_GROQ_FALLBACK_MODELS = "openai/gpt-oss-120b,qwen/qwen3.8-27b"
+
 
 class ConfigError(RuntimeError):
     """Raised when required environment variables are missing or invalid."""
@@ -58,6 +61,16 @@ def _number(env, name, default, cast, lo, hi):
     return value
 
 
+def _model_chain(raw: str, primary: str) -> list[str]:
+    """Parse a comma-separated model list, dropping blanks, duplicates and the primary model."""
+    models: list[str] = []
+    for item in str(raw or "").split(","):
+        model = item.strip()
+        if model and model != primary and model not in models:
+            models.append(model)
+    return models
+
+
 def _normalize_sip_uri(value: str, domain: str) -> str:
     uri = value.strip()
     if not uri:
@@ -86,6 +99,8 @@ class Settings:
     # --- Groq (speech-to-text + chat) ---
     groq_api_key: str = field(default="", repr=False)
     groq_chat_model: str = "openai/gpt-oss-20b"
+    # Live conversation fallbacks tried in order on HTTP 429 (never includes groq_chat_model).
+    groq_fallback_models: list[str] = field(default_factory=list)
     groq_stt_model: str = "whisper-large-v3-turbo"
     groq_email_api_key: str = field(default="", repr=False)
     groq_email_model: str = "openai/gpt-oss-20b"
@@ -153,7 +168,8 @@ class Settings:
         return (
             f"account={self.account_id_uri} transport={self.sip_transport}:{self.sip_effective_port} "
             f"registrar={self.registrar_uri} target={self.user_sip_uri} reminder_target={self.target_sip_uri} "
-            f"chat_model={self.groq_chat_model} stt_model={self.groq_stt_model} "
+            f"chat_model={self.groq_chat_model} "
+            f"fallback_models={','.join(self.groq_fallback_models) or 'none'} stt_model={self.groq_stt_model} "
             f"fish_model={self.fish_model} fish_format={self.fish_format} pc_bridge={bridge} "
             f"http={self.http_host}:{self.http_port} vad_silence_ms={self.vad_silence_ms} "
             f"ack={'on' if self.ack_enabled else 'off'} barge_in={'on' if self.barge_in else 'off'}"
@@ -173,6 +189,13 @@ class Settings:
 
         groq_api_key = _env(env, "GROQ_API_KEY")
         groq_chat_model = _env(env, "GROQ_CHAT_MODEL", "openai/gpt-oss-20b") or "openai/gpt-oss-20b"
+        # Fallback chat models for live replies on a 429. Unset uses the defaults; an explicitly
+        # blank value (GROQ_FALLBACK_MODELS=) disables model fallback. The primary model is always
+        # removed so the chain never tries the same model twice.
+        fallback_raw = env.get("GROQ_FALLBACK_MODELS")
+        if fallback_raw is None:
+            fallback_raw = DEFAULT_GROQ_FALLBACK_MODELS
+        groq_fallback_models = _model_chain(fallback_raw, groq_chat_model)
         # Optional separate Groq credentials for background email triage; they keep email checks
         # from competing with live SIP calls for the same rate limit and fall back to the main ones.
         groq_email_api_key = _env(env, "GROQ_EMAIL_API_KEY") or groq_api_key
@@ -194,6 +217,7 @@ class Settings:
             sip_registrar_uri=_env(env, "SIP_REGISTRAR_URI"),
             groq_api_key=groq_api_key,
             groq_chat_model=groq_chat_model,
+            groq_fallback_models=groq_fallback_models,
             groq_stt_model=_env(env, "GROQ_STT_MODEL", "whisper-large-v3-turbo") or "whisper-large-v3-turbo",
             groq_email_api_key=groq_email_api_key,
             groq_email_model=groq_email_model,
