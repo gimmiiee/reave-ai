@@ -5,6 +5,8 @@ import hashlib
 import hmac
 import json
 import logging
+import time
+from collections import deque
 from datetime import datetime
 from types import SimpleNamespace
 
@@ -16,6 +18,7 @@ from app import instagram as instagram_module
 from app.brain import BrainError, JarvisBrain
 from app.instagram import (
     GROQ_CHAT_COMPLETIONS_URL,
+    GUEST_RATE_LIMIT_MAX,
     GUEST_SYSTEM_PROMPT,
     MAX_GUEST_REPLY_CHARS,
     MAX_HISTORY_TURNS,
@@ -1157,3 +1160,78 @@ def test_owner_answer_is_untouched_by_guest_indicators_and_lead_capture(monkeypa
     assert http.calls[0]["json"]["recipient"] == {"id": SENDER}
     assert webhook._guest_leads == {}
     assert not any("Guest lead captured" in record.getMessage() for record in caplog.records)
+
+
+# --------------------------------------------------------------------------- guest mode: rate limit
+def test_guest_rate_limit_defaults_to_thirty_per_hour(monkeypatch):
+    monkeypatch.delenv("IG_GUEST_RATE_LIMIT", raising=False)
+    webhook = guest_webhook(RecordingHTTP())
+    assert GUEST_RATE_LIMIT_MAX == 30
+    assert webhook.guest_rate_limit == 30
+    # 30 messages per sender pass in one hour window; the 31st is rejected for that sender only.
+    assert all(webhook._check_guest_rate_limit(OTHER_SENDER) for _ in range(30))
+    assert webhook._check_guest_rate_limit(OTHER_SENDER) is False
+    assert webhook._check_guest_rate_limit(SENDER) is True
+
+
+def test_guest_rate_limit_reads_env_and_settings_and_falls_back_to_thirty(monkeypatch):
+    # Unset everywhere -> 30.
+    monkeypatch.delenv("IG_GUEST_RATE_LIMIT", raising=False)
+    assert guest_webhook(RecordingHTTP()).guest_rate_limit == 30
+    # Environment variable is read when the settings object has no value.
+    monkeypatch.setenv("IG_GUEST_RATE_LIMIT", "7")
+    assert guest_webhook(RecordingHTTP()).guest_rate_limit == 7
+    # A non-blank settings attribute wins over the environment; surrounding spaces are fine.
+    settings = SimpleNamespace(
+        ig_access_token=IG_TOKEN, ig_guest_api_key="gsk-guest-test", ig_guest_models="", ig_guest_rate_limit=" 4 ",
+    )
+    assert InstagramWebhook(settings=settings, brain=None, http_client=RecordingHTTP()).guest_rate_limit == 4
+    # An integer attribute works too, and a blank attribute falls back to the env variable.
+    settings.ig_guest_rate_limit = 12
+    assert InstagramWebhook(settings=settings, brain=None, http_client=RecordingHTTP()).guest_rate_limit == 12
+    settings.ig_guest_rate_limit = "   "
+    assert InstagramWebhook(settings=settings, brain=None, http_client=RecordingHTTP()).guest_rate_limit == 7
+    # Invalid or non-positive values (env or attribute) fall back to 30.
+    for bad in ("", "   ", "abc", "0", "-5", "3.5", "thirty"):
+        monkeypatch.setenv("IG_GUEST_RATE_LIMIT", bad)
+        assert guest_webhook(RecordingHTTP()).guest_rate_limit == 30, bad
+        settings.ig_guest_rate_limit = bad
+        assert InstagramWebhook(settings=settings, brain=None, http_client=RecordingHTTP()).guest_rate_limit == 30, bad
+
+
+def test_guest_rate_limit_message_tells_the_guest_to_try_again_in_an_hour(monkeypatch):
+    monkeypatch.setenv("IG_GUEST_RATE_LIMIT", "2")
+    monkeypatch.delenv("IG_ALLOWED_SENDER_ID", raising=False)
+    turn = [graph_ok(), graph_ok(), groq_reply("Sure thing, sir."), graph_ok(), graph_ok()]
+    http = RecordingHTTP(*(turn * 2), graph_ok(), graph_ok(), graph_ok(), graph_ok())
+    webhook = guest_webhook(http, models="openai/gpt-oss-20b")
+    assert webhook.guest_rate_limit == 2
+    for _ in range(2):
+        assert asyncio.run(webhook._answer(DirectMessage(sender_id=OTHER_SENDER, text="hello"))) is True
+
+    # The third message in the same hour gets a friendly limit DM and never reaches Groq.
+    assert asyncio.run(webhook._answer(DirectMessage(sender_id=OTHER_SENDER, text="hello again"))) is True
+    kinds = [post_kind(call) for call in http.calls]
+    assert kinds.count(("groq", "openai/gpt-oss-20b")) == 2
+    assert kinds[-4:] == [
+        ("action", "mark_seen"),
+        ("action", "typing_on"),
+        ("dm", "You've hit the hourly message limit (2 messages/hour). Please try again in an hour."),
+        ("action", "typing_off"),
+    ]
+    assert http.calls[-2]["json"]["recipient"] == {"id": OTHER_SENDER}
+    # The rejected message is not added to the guest history.
+    assert len([m for m in webhook._guest_history[OTHER_SENDER] if m["role"] == "user"]) == 2
+
+    # With the default limit the message quotes 30 messages/hour.
+    monkeypatch.delenv("IG_GUEST_RATE_LIMIT", raising=False)
+    default_http = RecordingHTTP(graph_ok(), graph_ok(), graph_ok(), graph_ok())
+    default = guest_webhook(default_http)
+    assert default.guest_rate_limit == 30
+    default._guest_rate_log[OTHER_SENDER] = deque([time.monotonic()] * 30)
+    assert asyncio.run(default._answer(DirectMessage(sender_id=OTHER_SENDER, text="one more"))) is True
+    limit_dm = [post_kind(call) for call in default_http.calls]
+    assert limit_dm[2] == (
+        "dm",
+        "You've hit the hourly message limit (30 messages/hour). Please try again in an hour.",
+    )

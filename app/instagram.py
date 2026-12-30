@@ -57,7 +57,9 @@ GUEST_SYSTEM_PROMPT = (
     "[LEAD: email=<their email, or none> | summary=<one short line about what they need>]. "
     "Omit the tag for ordinary chat."
 )
-GUEST_RATE_LIMIT_MAX = 10
+# Default per-sender hourly Guest limit; override with IG_GUEST_RATE_LIMIT (or the
+# ig_guest_rate_limit settings attribute). Anything unset or invalid falls back to 30/hour.
+GUEST_RATE_LIMIT_MAX = 30
 GUEST_RATE_LIMIT_WINDOW_SECONDS = 3600.0
 # Guest answers are kept strictly under this many characters (Instagram's own limit is 1000).
 MAX_GUEST_REPLY_CHARS = 800
@@ -356,6 +358,25 @@ class InstagramWebhook:
         return parsed if parsed else list(DEFAULT_GUEST_MODELS)
 
     @property
+    def guest_rate_limit(self) -> int:
+        """Guest DMs allowed per sender per hour (default 30).
+
+        Read from the ig_guest_rate_limit settings attribute when set, otherwise from the
+        IG_GUEST_RATE_LIMIT environment variable. Blank, non-numeric or non-positive values fall
+        back to GUEST_RATE_LIMIT_MAX (30).
+        """
+        raw = getattr(self._settings, "ig_guest_rate_limit", None)
+        if raw is None or (isinstance(raw, str) and not raw.strip()):
+            raw = os.getenv("IG_GUEST_RATE_LIMIT", "")
+        if isinstance(raw, bool):
+            return GUEST_RATE_LIMIT_MAX
+        try:
+            limit = int(str(raw).strip())
+        except (TypeError, ValueError):
+            return GUEST_RATE_LIMIT_MAX
+        return limit if limit > 0 else GUEST_RATE_LIMIT_MAX
+
+    @property
     def enabled(self) -> bool:
         return bool(self.access_token and self.verify_token)
 
@@ -441,7 +462,8 @@ class InstagramWebhook:
             logger.info("Guest DM rate limit reached for %s", message.sender_id)
             return await self.send_message(
                 message.sender_id,
-                "You've hit the hourly message limit (10 messages/hour). Please try again later.",
+                f"You've hit the hourly message limit ({self.guest_rate_limit} messages/hour). "
+                "Please try again in an hour.",
             )
 
         history = self._track(self._guest_history, message.sender_id)
@@ -489,7 +511,7 @@ class InstagramWebhook:
         bucket = self._guest_rate_log.setdefault(sender_id, deque())
         while bucket and now - bucket[0] > GUEST_RATE_LIMIT_WINDOW_SECONDS:
             bucket.popleft()
-        if len(bucket) >= GUEST_RATE_LIMIT_MAX:
+        if len(bucket) >= self.guest_rate_limit:
             return False
         bucket.append(now)
         return True
