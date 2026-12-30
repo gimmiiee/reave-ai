@@ -1,14 +1,14 @@
 """Optional Instagram DM webhook integration for JARVIS (Meta Messenger Platform API).
 
 Incoming direct messages arrive as webhook POSTs from Meta. The server verifies them, answers
-200 at once and does the actual thinking in a background task through the same JarvisBrain used
-by SIP calls, so the pc_bridge laptop tools and the Groq model fallback chain are shared. Replies
-go back out over the Graph API with a permanent system-user access token.
+200 at once and does the actual thinking in a background task.
 
-Configuration comes from IG_ACCESS_TOKEN (send), IG_VERIFY_TOKEN (GET verification),
-IG_APP_SECRET (optional X-Hub-Signature-256 check) and IG_ALLOWED_SENDER_ID (optional, restrict
-who may trigger JARVIS). When IG_ACCESS_TOKEN or IG_VERIFY_TOKEN is missing the integration is
-disabled cleanly and SIP calls are unaffected.
+Two modes:
+- Owner mode (sender_id in comma-separated IG_ALLOWED_SENDER_ID): uses JarvisBrain with full
+  pc_bridge laptop tools and personal context.
+- Guest mode (everyone else): uses a separate Groq API key (IG_GUEST_API_KEY) with
+  openai/gpt-oss-120b -> openai/gpt-oss-20b fallback, zero tools, no personal info, and a
+  per-user rate limit.
 """
 
 from __future__ import annotations
@@ -17,6 +17,9 @@ import asyncio
 import hashlib
 import hmac
 import logging
+import os
+import time
+from collections import deque
 from dataclasses import dataclass
 from typing import Any
 
@@ -26,14 +29,22 @@ from .brain import BrainError
 
 logger = logging.getLogger("jarvis.instagram")
 
-GRAPH_API_VERSION = "v25.0"
+GRAPH_API_VERSION = "v27.0"
 GRAPH_API_BASE = "https://graph.facebook.com"
-SEND_MESSAGES_URL = f"{GRAPH_API_BASE}/{GRAPH_API_VERSION}/me/messages"
+SEND_MESSAGES_URL = f"{GRAPH_API_BASE}/{GRAPH_API_VERSION}/17841432710248455/messages"
+
+GROQ_CHAT_COMPLETIONS_URL = "https://api.groq.com/openai/v1/chat/completions"
+DEFAULT_GUEST_MODELS = ("openai/gpt-oss-120b", "openai/gpt-oss-20b")
+GUEST_SYSTEM_PROMPT = (
+    "You are JARVIS, an AI assistant built by Ghilman Muhammad and owned by GLIMAY Co., "
+    "replying over Instagram Direct Messages. Keep replies friendly, clear, concise, and under "
+    "800 characters. You have no access to any private devices, files, emails, or personal accounts."
+)
+GUEST_RATE_LIMIT_MAX = 10
+GUEST_RATE_LIMIT_WINDOW_SECONDS = 3600.0
 
 # Per-sender memory sent to the brain: the last 6 exchanges (12 messages: user + assistant).
 MAX_HISTORY_TURNS = 6
-# Upper bound on remembered senders (oldest idle conversation is dropped first). With
-# IG_ALLOWED_SENDER_ID set there is only ever one sender in this map.
 MAX_TRACKED_SENDERS = 200
 # Instagram rejects text messages longer than 1000 characters.
 MAX_TEXT_CHARS = 1000
@@ -41,12 +52,12 @@ SEND_TIMEOUT_SECONDS = 30.0
 SIGNATURE_PREFIX = "sha256="
 
 
-def verify_signature(app_secret: str, raw_body: bytes, signature_header: str | None) -> bool:
-    """Check Meta's X-Hub-Signature-256 header: hex HMAC-SHA256 of the raw body, prefixed 'sha256='.
+def _parse_csv(raw: str) -> list[str]:
+    return [item.strip() for item in str(raw or "").split(",") if item.strip()]
 
-    Returns True when no app secret is configured (signature checking is optional), otherwise
-    only for an exact match against the raw request bytes.
-    """
+
+def verify_signature(app_secret: str, raw_body: bytes, signature_header: str | None) -> bool:
+    """Check Meta's X-Hub-Signature-256 header: hex HMAC-SHA256 of the raw body, prefixed 'sha256='."""
     secret = str(app_secret or "").strip()
     if not secret:
         return True
@@ -69,7 +80,6 @@ class DirectMessage:
 
 
 def _as_id(value: Any) -> str:
-    """Read an Instagram-scoped ID from a {"id": ...} object; anything else is treated as missing."""
     if not isinstance(value, dict):
         return ""
     raw = value.get("id")
@@ -81,16 +91,16 @@ def _as_id(value: Any) -> str:
 def parse_direct_messages(payload: Any, *, allowed_sender_id: str = "") -> list[DirectMessage]:
     """Extract answerable DMs from a webhook payload (entry[].messaging[]).
 
-    Ignores events without a text message (reads, reactions, attachments-only, malformed items),
-    echoes of the bot's own outgoing messages (is_echo), anything from a sender other than
-    allowed_sender_id when that is set, and duplicate events with the same mid.
+    Note: allowed_sender_id is kept for backwards compatibility; when called from
+    InstagramWebhook.process(), all non-echo text DMs are returned so Guest mode can handle
+    non-owner senders.
     """
     if not isinstance(payload, dict):
         return []
     entries = payload.get("entry")
     if not isinstance(entries, list):
         return []
-    allowed = str(allowed_sender_id or "").strip()
+    allowed_set = set(_parse_csv(allowed_sender_id))
     messages: list[DirectMessage] = []
     seen: set[tuple[str, str]] = set()
     for entry in entries:
@@ -105,7 +115,7 @@ def parse_direct_messages(payload: Any, *, allowed_sender_id: str = "") -> list[
             sender_id = _as_id(event.get("sender"))
             if not sender_id:
                 continue
-            if allowed and sender_id != allowed:
+            if allowed_set and sender_id not in allowed_set:
                 continue
             message = event.get("message")
             if not isinstance(message, dict):
@@ -145,7 +155,7 @@ def outgoing_text(text: Any, limit: int = MAX_TEXT_CHARS) -> str:
 
 
 class InstagramWebhook:
-    """Answers Instagram DMs through JARVIS's brain and sends the replies over the Graph API."""
+    """Answers Instagram DMs in Owner mode (JARVIS brain) or Guest mode (sandboxed Groq LLM)."""
 
     def __init__(
         self,
@@ -160,6 +170,8 @@ class InstagramWebhook:
         self._http = http_client
         self._max_turns = max(1, int(max_turns))
         self._history: dict[str, list[dict[str, str]]] = {}
+        self._guest_history: dict[str, list[dict[str, str]]] = {}
+        self._guest_rate_log: dict[str, deque[float]] = {}
         self._sender_locks: dict[str, asyncio.Lock] = {}
 
     # ------------------------------------------------------------------ configuration views
@@ -176,20 +188,36 @@ class InstagramWebhook:
         return str(getattr(self._settings, "ig_app_secret", "") or "").strip()
 
     @property
-    def allowed_sender_id(self) -> str:
-        return str(getattr(self._settings, "ig_allowed_sender_id", "") or "").strip()
+    def allowed_sender_ids(self) -> set[str]:
+        raw = getattr(self._settings, "ig_allowed_sender_id", "") or os.getenv("IG_ALLOWED_SENDER_ID", "")
+        return set(_parse_csv(raw))
+
+    @property
+    def guest_api_key(self) -> str:
+        raw = getattr(self._settings, "ig_guest_api_key", "") or os.getenv("IG_GUEST_API_KEY", "")
+        return str(raw).strip()
+
+    @property
+    def guest_models(self) -> list[str]:
+        raw = getattr(self._settings, "ig_guest_models", "") or os.getenv("IG_GUEST_MODELS", "")
+        parsed = _parse_csv(raw)
+        return parsed if parsed else list(DEFAULT_GUEST_MODELS)
 
     @property
     def enabled(self) -> bool:
-        """Both the sending token and the webhook verify token are needed to run Instagram."""
         return bool(self.access_token and self.verify_token)
 
+    @property
+    def allowed_sender_id(self) -> str:
+        return ""
+        
+    def _is_owner(self, sender_id: str) -> bool:
+        return sender_id in self.allowed_sender_ids
+
     def history_for(self, sender_id: str) -> list[dict[str, str]]:
-        """A copy of the stored conversation for one sender."""
         return [dict(item) for item in self._history.get(sender_id, [])]
 
     def verify(self, mode: str, token: str) -> bool:
-        """True when a GET /webhook/instagram request matches IG_VERIFY_TOKEN and hub.mode=subscribe."""
         expected = self.verify_token
         if not self.enabled or mode != "subscribe" or not token or not expected:
             return False
@@ -197,12 +225,9 @@ class InstagramWebhook:
 
     # ------------------------------------------------------------------ processing
     async def process(self, payload: Any) -> int:
-        """Answer every eligible DM in a webhook payload. Returns the number of replies sent."""
-        messages = parse_direct_messages(payload, allowed_sender_id=self.allowed_sender_id)
+        # Parse all non-echo text DMs; we route Owner vs Guest below.
+        messages = parse_direct_messages(payload, allowed_sender_id="")
         if not messages:
-            return 0
-        if self._brain is None:
-            logger.warning("Instagram DM received but no brain is attached; ignoring %d message(s)", len(messages))
             return 0
         sent = 0
         for message in messages:
@@ -211,42 +236,131 @@ class InstagramWebhook:
         return sent
 
     async def _answer(self, message: DirectMessage) -> bool:
-        # One lock per sender keeps back-to-back DMs in order and their history consistent.
-        history = self._track(message.sender_id)
         lock = self._sender_locks.setdefault(message.sender_id, asyncio.Lock())
         async with lock:
-            try:
-                reply = await self._brain.reply([dict(item) for item in history], message.text)
-            except BrainError as exc:
-                logger.warning("JARVIS could not answer an Instagram DM from %s: %s", message.sender_id, exc)
-                return False
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                logger.warning(
-                    "Unexpected error while answering an Instagram DM from %s (%s)",
-                    message.sender_id, exc.__class__.__name__,
-                )
-                return False
-            text = outgoing_text(reply)
-            if not text:
-                logger.warning("JARVIS produced no text for an Instagram DM from %s", message.sender_id)
-                return False
-            if not await self.send_message(message.sender_id, text):
-                return False
-            self._remember(history, message.text, text)
-            return True
+            if self._is_owner(message.sender_id):
+                return await self._answer_owner(message)
+            return await self._answer_guest(message)
 
-    def _track(self, sender_id: str) -> list[dict[str, str]]:
-        """Return this sender's history list, making room first if too many senders are tracked."""
-        history = self._history.get(sender_id)
+    async def _answer_owner(self, message: DirectMessage) -> bool:
+        if self._brain is None:
+            logger.warning("Owner DM received from %s but no brain is attached", message.sender_id)
+            return False
+        history = self._track(self._history, message.sender_id)
+        try:
+            reply = await self._brain.reply([dict(item) for item in history], message.text)
+        except BrainError as exc:
+            logger.warning("JARVIS could not answer owner DM from %s: %s", message.sender_id, exc)
+            return False
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning(
+                "Unexpected error while answering owner DM from %s (%s)",
+                message.sender_id, exc.__class__.__name__,
+            )
+            return False
+        text = outgoing_text(reply)
+        if not text:
+            return False
+        if not await self.send_message(message.sender_id, text):
+            return False
+        self._remember(history, message.text, text)
+        return True
+
+    async def _answer_guest(self, message: DirectMessage) -> bool:
+        if not self.guest_api_key:
+            logger.info("Ignoring guest DM from %s (IG_GUEST_API_KEY not set)", message.sender_id)
+            return False
+
+        if not self._check_guest_rate_limit(message.sender_id):
+            logger.info("Guest DM rate limit reached for %s", message.sender_id)
+            return await self.send_message(
+                message.sender_id,
+                "You've hit the hourly message limit (10 messages/hour). Please try again later.",
+            )
+
+        history = self._track(self._guest_history, message.sender_id)
+        reply = await self._call_guest_llm(history, message.text)
+        text = outgoing_text(reply)
+        if not text:
+            return False
+        if not await self.send_message(message.sender_id, text):
+            return False
+        self._remember(history, message.text, text)
+        return True
+
+    def _check_guest_rate_limit(self, sender_id: str) -> bool:
+        now = time.monotonic()
+        bucket = self._guest_rate_log.setdefault(sender_id, deque())
+        while bucket and now - bucket[0] > GUEST_RATE_LIMIT_WINDOW_SECONDS:
+            bucket.popleft()
+        if len(bucket) >= GUEST_RATE_LIMIT_MAX:
+            return False
+        bucket.append(now)
+        return True
+
+    async def _call_guest_llm(self, history: list[dict[str, str]], user_text: str) -> str:
+        messages = [{"role": "system", "content": GUEST_SYSTEM_PROMPT}]
+        messages.extend(dict(item) for item in history)
+        messages.append({"role": "user", "content": user_text})
+
+        headers = {
+            "Authorization": f"Bearer {self.guest_api_key}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        }
+
+        for model in self.guest_models:
+            payload = {
+                "model": model,
+                "messages": messages,
+                "max_tokens": 350,
+            }
+            try:
+                if self._http is not None:
+                    response = await self._http.post(
+                        GROQ_CHAT_COMPLETIONS_URL, headers=headers, json=payload
+                    )
+                else:
+                    timeout = httpx.Timeout(SEND_TIMEOUT_SECONDS, connect=10.0)
+                    async with httpx.AsyncClient(timeout=timeout) as client:
+                        response = await client.post(
+                            GROQ_CHAT_COMPLETIONS_URL, headers=headers, json=payload
+                        )
+            except Exception as exc:
+                logger.warning("Guest LLM call failed on %s (%s): %s", model, exc.__class__.__name__, exc)
+                continue
+
+            status = int(getattr(response, "status_code", 0) or 0)
+            if 200 <= status < 300:
+                try:
+                    data = response.json()
+                    content = data["choices"][0]["message"]["content"]
+                    if isinstance(content, str) and content.strip():
+                        logger.info("Guest DM answered using model %s", model)
+                        return content
+                except Exception as exc:
+                    logger.warning("Guest LLM response parse error on %s: %s", model, exc)
+                    continue
+            else:
+                detail = ""
+                try:
+                    detail = str(response.text)[:200]
+                except Exception:
+                    pass
+                logger.warning("Guest LLM model %s returned HTTP %s: %s", model, status, detail)
+
+        return ""
+
+    def _track(self, store: dict[str, list[dict[str, str]]], sender_id: str) -> list[dict[str, str]]:
+        history = store.get(sender_id)
         if history is None:
-            while len(self._history) >= MAX_TRACKED_SENDERS:
-                oldest = next(iter(self._history))
-                self._history.pop(oldest, None)
-                self._sender_locks.pop(oldest, None)
+            while len(store) >= MAX_TRACKED_SENDERS:
+                oldest = next(iter(store))
+                store.pop(oldest, None)
             history = []
-            self._history[sender_id] = history
+            store[sender_id] = history
         return history
 
     def _remember(self, history: list[dict[str, str]], user_text: str, reply_text: str) -> None:
@@ -257,12 +371,11 @@ class InstagramWebhook:
             del history[:-limit]
 
     async def send_message(self, recipient_id: str, text: str) -> bool:
-        """Send one DM reply via POST /v25.0/me/messages. Never raises; returns True on 2xx."""
+        """Send one DM reply via POST /v27.0/17841432710248455/messages. Never raises."""
         token = self.access_token
         body_text = outgoing_text(text)
         if not token or not body_text or not recipient_id:
             return False
-        url = SEND_MESSAGES_URL
         headers = {
             "Authorization": f"Bearer {token}",
             "Content-Type": "application/json",
@@ -271,11 +384,11 @@ class InstagramWebhook:
         body = {"recipient": {"id": recipient_id}, "message": {"text": body_text}}
         try:
             if self._http is not None:
-                response = await self._http.post(url, headers=headers, json=body)
+                response = await self._http.post(SEND_MESSAGES_URL, headers=headers, json=body)
             else:
                 timeout = httpx.Timeout(SEND_TIMEOUT_SECONDS, connect=10.0)
                 async with httpx.AsyncClient(timeout=timeout) as client:
-                    response = await client.post(url, headers=headers, json=body)
+                    response = await client.post(SEND_MESSAGES_URL, headers=headers, json=body)
         except Exception as exc:
             logger.warning(
                 "Instagram reply to %s failed (%s): %s", recipient_id, exc.__class__.__name__, exc
