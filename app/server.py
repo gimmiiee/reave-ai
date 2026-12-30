@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 import hmac
+import json
 import logging
 from typing import Any
 
-from fastapi import FastAPI, Header, Request
-from fastapi.responses import JSONResponse
+from fastapi import BackgroundTasks, FastAPI, Header, Request
+from fastapi.responses import JSONResponse, PlainTextResponse
 from pydantic import BaseModel, Field
 
 from . import __version__
+from .instagram import InstagramWebhook, parse_direct_messages, verify_signature
 
 logger = logging.getLogger("jarvis.server")
 
@@ -25,8 +27,14 @@ def _error(status: int, code: str, message: str) -> JSONResponse:
     return JSONResponse(status_code=status, content={"ok": False, "error": code, "message": message})
 
 
-def create_app(*, settings: Any, client: Any) -> FastAPI:
-    """Build the FastAPI app. `client` is a SipClient-like object (None is tolerated for /health)."""
+def create_app(*, settings: Any, client: Any, brain: Any = None, http_client: Any = None) -> FastAPI:
+    """Build the FastAPI app.
+
+    `client` is a SipClient-like object (None is tolerated for /health). `brain` and `http_client`
+    are used by the optional Instagram DM webhook: the brain is the same JarvisBrain as SIP calls
+    (so pc_bridge tools and the Groq fallback chain are shared) and the HTTP client is the shared
+    httpx.AsyncClient used to call the Graph API. Both may be None; Instagram is inert then.
+    """
     app = FastAPI(
         title="JARVIS SIP Voice Agent",
         version=__version__,
@@ -36,6 +44,9 @@ def create_app(*, settings: Any, client: Any) -> FastAPI:
     )
     app.state.settings = settings
     app.state.client = client
+    app.state.brain = brain
+    app.state.http_client = http_client
+    app.state.instagram = InstagramWebhook(settings=settings, brain=brain, http_client=http_client)
 
     @app.get("/health")
     async def health() -> JSONResponse:
@@ -88,5 +99,57 @@ def create_app(*, settings: Any, client: Any) -> FastAPI:
 
         logger.info("Outbound call requested by /call (%d characters)", len(message))
         return JSONResponse(status_code=200, content={"ok": True, "status": "ringing", "calling": target})
+
+    # ------------------------------------------------------------------ Instagram DM webhook
+    @app.get("/webhook/instagram")
+    async def instagram_verify(request: Request) -> Any:
+        ig: InstagramWebhook = app.state.instagram
+        if not ig.enabled:
+            logger.warning("Instagram webhook verification refused: IG_ACCESS_TOKEN / IG_VERIFY_TOKEN are not set")
+            return _error(403, "instagram_disabled", "Instagram integration is not configured.")
+        params = request.query_params
+        mode = params.get("hub.mode", "")
+        token = params.get("hub.verify_token", "")
+        challenge = params.get("hub.challenge", "")
+        if not ig.verify(mode, token):
+            logger.warning("Rejected Instagram webhook verification (bad hub.mode or verify token)")
+            return _error(403, "verification_failed", "Instagram webhook verification failed.")
+        logger.info("Instagram webhook verified")
+        return PlainTextResponse(challenge, status_code=200)
+
+    @app.post("/webhook/instagram")
+    async def instagram_webhook(request: Request, background_tasks: BackgroundTasks) -> JSONResponse:
+        ig: InstagramWebhook = app.state.instagram
+        if not ig.enabled:
+            logger.warning("Instagram webhook POST refused: IG_ACCESS_TOKEN / IG_VERIFY_TOKEN are not set")
+            return _error(403, "instagram_disabled", "Instagram integration is not configured.")
+
+        raw_body = await request.body()
+        if ig.app_secret:
+            signature = request.headers.get("X-Hub-Signature-256", "")
+            if not verify_signature(ig.app_secret, raw_body, signature):
+                logger.warning("Rejected Instagram webhook POST with a missing or invalid X-Hub-Signature-256")
+                return _error(403, "invalid_signature", "Missing or invalid X-Hub-Signature-256 header.")
+
+        try:
+            payload = json.loads(raw_body.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            logger.warning("Rejected Instagram webhook POST with an empty or invalid JSON body")
+            return _error(400, "invalid_payload", "The request body must be JSON.")
+
+        messages = parse_direct_messages(payload, allowed_sender_id=ig.allowed_sender_id)
+        if not messages:
+            # Echoes, reads, reactions, attachment-only events and other senders are acknowledged
+            # with 200 so Meta does not keep retrying them.
+            return JSONResponse(status_code=200, content={"ok": True, "status": "ignored"})
+        if app.state.brain is None:
+            logger.warning("Instagram DM received but the brain is not attached; ignoring it")
+            return JSONResponse(status_code=200, content={"ok": True, "status": "ignored"})
+
+        # Answer Meta immediately; the brain call (which may use pc_bridge) and the Graph API
+        # reply happen after the response has been sent.
+        background_tasks.add_task(ig.process, payload)
+        logger.info("Instagram DM webhook accepted: %d message(s) queued", len(messages))
+        return JSONResponse(status_code=200, content={"ok": True, "status": "accepted", "messages": len(messages)})
 
     return app

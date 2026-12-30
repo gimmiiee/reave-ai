@@ -111,7 +111,7 @@ async def run(settings: Settings) -> None:
         logger.debug("SIP event %s %s", kind, payload)
 
     sip = SipClient(settings, session_factory=session_factory, loop=loop, on_event=on_event)
-    app = create_app(settings=settings, client=sip)
+    app = create_app(settings=settings, client=sip, brain=brain, http_client=http)
     config = uvicorn.Config(
         app,
         host=settings.http_host,
@@ -139,6 +139,13 @@ async def run(settings: Settings) -> None:
         "HTTP trigger listening on http://%s:%s (reminder and email calls will ring %s)",
         settings.http_host, settings.http_port, settings.target_sip_uri,
     )
+    if settings.ig_enabled:
+        logger.info(
+            "Instagram DM webhook enabled at /webhook/instagram%s",
+            " (restricted to one sender)" if settings.ig_allowed_sender_id else "",
+        )
+    else:
+        logger.info("Instagram DM webhook is off: set IG_ACCESS_TOKEN and IG_VERIFY_TOKEN to enable it")
     try:
         await server.serve()
     finally:

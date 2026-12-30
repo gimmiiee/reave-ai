@@ -288,6 +288,43 @@ Email triage (both the background watcher and `check_emails`) uses `GROQ_EMAIL_A
 
 ---
 
+## 9. Instagram DMs (optional webhook)
+
+JARVIS can answer Instagram direct messages from the same HTTP server (port 8080) through the **same brain as phone calls**: the same `pc_bridge` laptop tools, the same Groq fallback models on a 429 and the same "sir" persona. Replies are plain text (Instagram has no voice), cut to Instagram's 1000-character limit and sent as `{"recipient": {"id": sender_id}, "message": {"text": reply}}` to `POST https://graph.facebook.com/v25.0/me/messages`.
+
+One-time setup:
+
+1. Create a free Meta app at developers.facebook.com with the **Instagram** product and link your Instagram professional (Business/Creator) account. Use a **system-user access token** with messaging permissions as `IG_ACCESS_TOKEN` (short-lived user tokens expire; the system-user token does not).
+2. Pick any long random string for `IG_VERIFY_TOKEN` in `.env` and paste the same value into the Meta app's webhook **Verify token** field.
+3. Expose port 8080 over HTTPS (the same tunnel or reverse proxy you use for `POST /call`) and set the webhook callback URL to `https://<your-host>/webhook/instagram`, subscribed to the `messages` field.
+4. Recommended: set `IG_APP_SECRET` (Meta app dashboard -> App settings -> Basic -> App secret) so every POST must carry a valid `X-Hub-Signature-256`, and set `IG_ALLOWED_SENDER_ID` to your own Instagram-scoped ID so only you can trigger JARVIS (and with it `pc_command` on your laptop).
+
+`GET /webhook/instagram` is Meta's verification handshake: when `hub.mode=subscribe` and `hub.verify_token` equals `IG_VERIFY_TOKEN`, it returns `hub.challenge` as plain text with HTTP 200; anything else gets 403.
+
+`POST /webhook/instagram` handles incoming DMs:
+
+- If `IG_APP_SECRET` is set, the raw body must match the `X-Hub-Signature-256` header (hex HMAC-SHA256 with a `sha256=` prefix) or the request is rejected with 403 before anything else happens.
+- Echoes of the bot's own messages (`is_echo: true`), read and reaction receipts, attachment-only events, empty or non-text events and duplicate message IDs are acknowledged with 200 and ignored. DMs from anyone other than `IG_ALLOWED_SENDER_ID` (when set) are ignored the same way - no brain call, so no access to `pc_bridge`.
+- The route answers `200 {"ok": true, "status": "accepted", "messages": N}` straight away; JARVIS thinks and sends the reply in a background task, so Meta never times out or retries.
+- Each sender has their own short history: the last **6 exchanges** (12 messages) are sent along with the next DM. A turn whose reply could not be sent is not remembered.
+- If the brain fails (for example every Groq model is rate-limited after its retries) or the Graph API rejects the send, the failure is logged and nothing is sent; the webhook has already returned 200.
+
+```bash
+# What Meta calls to verify the webhook (should print your challenge with HTTP 200)
+curl -s "http://127.0.0.1:8080/webhook/instagram?hub.mode=subscribe&hub.verify_token=$IG_VERIFY_TOKEN&hub.challenge=hello"
+```
+
+| Variable | Default | Notes |
+| --- | --- | --- |
+| `IG_ACCESS_TOKEN` | unset | Permanent system-user token used for `POST /v25.0/me/messages`. Required (together with `IG_VERIFY_TOKEN`) to enable Instagram |
+| `IG_VERIFY_TOKEN` | unset | Secret string Meta echoes during `GET /webhook/instagram` verification. Required to enable Instagram |
+| `IG_APP_SECRET` | unset | Optional; when set, every POST must carry a valid `X-Hub-Signature-256` |
+| `IG_ALLOWED_SENDER_ID` | unset | Optional; only this Instagram-scoped sender ID may trigger JARVIS. Recommended whenever `pc_bridge` is configured |
+
+If either `IG_ACCESS_TOKEN` or `IG_VERIFY_TOKEN` is unset (or blank), the integration is disabled cleanly: both Instagram routes return 403 `instagram_disabled`, startup logs say the webhook is off, and SIP calls, `/health` and `/call` are untouched.
+
+---
+
 ## Configuration reference
 
 | Variable | Default | Notes |
@@ -316,6 +353,10 @@ Email triage (both the background watcher and `check_emails`) uses `GROQ_EMAIL_A
 | `GOOGLE_CALENDAR_CREDENTIALS_JSON` | unset | Service-account key JSON (one line) or path to the key file; optional |
 | `GOOGLE_CALENDAR_ID` | unset | Calendar to read and add events to (share it with the service account email); optional |
 | `EMAIL_ACCOUNTS_JSON` | unset | JSON list of IMAP/SMTP mailboxes (`name`, `imap_host`, `imap_port`, `smtp_host`, `smtp_port`, `user`, `pass`); optional, unset disables email |
+| `IG_ACCESS_TOKEN` | unset | Optional; Instagram system-user token for sending DM replies. Required (with `IG_VERIFY_TOKEN`) to enable the Instagram webhook |
+| `IG_VERIFY_TOKEN` | unset | Optional; secret Meta echoes during `GET /webhook/instagram` verification. Required to enable the Instagram webhook |
+| `IG_APP_SECRET` | unset | Optional; when set, `POST /webhook/instagram` requires a valid `X-Hub-Signature-256` |
+| `IG_ALLOWED_SENDER_ID` | unset | Optional; only this Instagram-scoped sender ID may trigger JARVIS (and `pc_bridge`). Unset accepts any sender |
 | `GREETING` | `JARVIS here, sir. How may I help?` | First line on inbound calls |
 | `ACK_ENABLED` | `false` | Set `true` to play the pre-cached "Yes, sir." / "One moment, sir." while thinking |
 | `ACK_DELAY_MS` / `FILLER_DELAY_MS` | `250` / `1100` | When the cached phrases start |
@@ -399,12 +440,13 @@ sip-agent/
     tools.py       OpenAI tool schemas + executors: get_current_time, web_search, remember_fact, forget_fact, calendar, reminders, email
     memory.py      SQLite long-term memory at data/memory.db (facts, reminders, seen_emails)
     reminders.py   background 30 s check that places outbound reminder calls with an LLM-written opener
+    instagram.py   optional Instagram DM webhook: signature check, event parsing, per-sender history, Graph API replies
     email_watcher.py  IMAP unread-mail check, Groq triage, SMTP sending and the 5 min email announcement watcher
     calendar_tool.py  Google Calendar via service account: list_calendar_events, create_calendar_event (Asia/Karachi)
     tts.py         Fish Audio client and on-disk phrase cache
     audio.py       16 kHz frame buffer bridging the SIP audio port and the call session
     vad.py         energy VAD with adaptive noise floor
-    server.py      FastAPI: GET /health, POST /call
+    server.py      FastAPI: GET /health, POST /call, GET/POST /webhook/instagram
   pc_bridge/       secure Windows PC bridge (server.py, README.md, requirements.txt)
   tests/           pytest suite + tests/harness loopback scripts
   Dockerfile, docker-compose.yml, .env.example, requirements*.txt

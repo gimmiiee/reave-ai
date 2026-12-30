@@ -1,0 +1,671 @@
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import hmac
+import json
+from datetime import datetime
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+
+from app.brain import BrainError, JarvisBrain
+from app.instagram import (
+    MAX_HISTORY_TURNS,
+    MAX_TEXT_CHARS,
+    SEND_MESSAGES_URL,
+    InstagramWebhook,
+    outgoing_text,
+    parse_direct_messages,
+    verify_signature,
+)
+from app.server import create_app
+from conftest import make_settings
+
+SECRET = "trigger-secret"
+IG_TOKEN = "ig-access-token-for-tests"
+VERIFY_TOKEN = "ig-verify-token-for-tests"
+APP_SECRET = "ig-app-secret-for-tests"
+SENDER = "17841400000000001"
+OTHER_SENDER = "17841400000000099"
+ACCOUNT_ID = "17841400000000000"
+BRIDGE_URL = "https://laptop.test/action"
+VERIFY_URL = "/webhook/instagram"
+
+
+# --------------------------------------------------------------------------- fakes and helpers
+class FakeBrain:
+    """Stands in for JarvisBrain.reply; records every (history, user_text) call."""
+
+    def __init__(self, replies: list[str] | None = None, error: Exception | None = None) -> None:
+        self.replies = list(replies or [])
+        self.error = error
+        self.calls: list[tuple[list[dict], str]] = []
+
+    async def reply(self, history, user_text, **kwargs):
+        self.calls.append(([dict(item) for item in history], user_text))
+        if self.error is not None:
+            raise self.error
+        if self.replies:
+            return self.replies.pop(0)
+        return f"Reply to {user_text}, sir."
+
+
+class FakeGraph:
+    """Fake async HTTP client for the Graph API send endpoint."""
+
+    def __init__(self, status_code: int = 200, error: Exception | None = None) -> None:
+        self.status_code = status_code
+        self.error = error
+        self.calls: list[dict] = []
+
+    async def post(self, url, headers=None, json=None):
+        self.calls.append({"url": url, "headers": dict(headers or {}), "json": json})
+        if self.error is not None:
+            raise self.error
+        if self.status_code >= 400:
+            return httpx.Response(self.status_code, json={"error": {"message": "rejected"}})
+        return httpx.Response(200, json={"recipient_id": json["recipient"]["id"], "message_id": "mid.sent"})
+
+
+class FakeSip:
+    def __init__(self) -> None:
+        self.registered = True
+        self.call_active = False
+        self.call_direction = ""
+        self.registration = {"code": 200, "reason": "OK", "expiration": 300}
+        self.placed: list[tuple[str, str]] = []
+
+    def place_call(self, uri: str, message: str = "") -> None:
+        self.placed.append((uri, message))
+
+
+def make_client(*, brain=None, graph=None, sip=None, **overrides):
+    """Build (TestClient, app). Instagram is configured unless an override blanks a token (None)."""
+    options = {"TRIGGER_SECRET": SECRET, "IG_ACCESS_TOKEN": IG_TOKEN, "IG_VERIFY_TOKEN": VERIFY_TOKEN}
+    options.update(overrides)
+    options = {key: value for key, value in options.items() if value is not None}
+    settings = make_settings(**options)
+    app = create_app(settings=settings, client=sip, brain=brain, http_client=graph)
+    return TestClient(app), app
+
+
+def dm_event(
+    sender_id: str = SENDER,
+    text: str | None = "hello jarvis",
+    *,
+    mid: str = "mid.1",
+    is_echo: bool = False,
+    attachments: list | None = None,
+) -> dict:
+    message: dict = {"mid": mid, "is_echo": is_echo}
+    if text is not None:
+        message["text"] = text
+    if attachments is not None:
+        message["attachments"] = attachments
+    return {
+        "sender": {"id": sender_id},
+        "recipient": {"id": ACCOUNT_ID},
+        "timestamp": 1798600000000,
+        "message": message,
+    }
+
+
+def dm_payload(*events: dict, entry_extra: dict | None = None) -> dict:
+    entry = {"id": ACCOUNT_ID, "time": 1798600000000, "messaging": list(events)}
+    if entry_extra:
+        entry.update(entry_extra)
+    return {"object": "instagram", "entry": [entry]}
+
+
+def sign(body: bytes, secret: str = APP_SECRET) -> str:
+    return "sha256=" + hmac.new(secret.encode("utf-8"), body, hashlib.sha256).hexdigest()
+
+
+def post_dm(client: TestClient, payload, *, headers: dict | None = None):
+    return client.post(VERIFY_URL, json=payload, headers=headers or {})
+
+
+# --------------------------------------------------------------------------- configuration
+def test_instagram_settings_defaults_derived_flag_and_secret_safety():
+    default = make_settings()
+    assert default.ig_access_token == "" and default.ig_verify_token == ""
+    assert default.ig_app_secret == "" and default.ig_allowed_sender_id == ""
+    assert default.ig_enabled is False
+    assert "instagram=not configured" in default.describe()
+
+    configured = make_settings(
+        IG_ACCESS_TOKEN=IG_TOKEN, IG_VERIFY_TOKEN=VERIFY_TOKEN, IG_APP_SECRET=APP_SECRET,
+        IG_ALLOWED_SENDER_ID=SENDER,
+    )
+    assert configured.ig_enabled is True
+    described = configured.describe()
+    assert "instagram=configured" in described
+    for secret in (IG_TOKEN, VERIFY_TOKEN, APP_SECRET):
+        assert secret not in described
+        assert secret not in repr(configured)
+    # The optional sender ID is not a credential, but it is also kept out of the log summary.
+    assert SENDER not in described
+
+    # Only one of the two required tokens is not enough: Instagram stays cleanly disabled.
+    for options in (
+        {"IG_ACCESS_TOKEN": "", "IG_VERIFY_TOKEN": VERIFY_TOKEN},
+        {"IG_ACCESS_TOKEN": IG_TOKEN, "IG_VERIFY_TOKEN": ""},
+        {"IG_ACCESS_TOKEN": "   ", "IG_VERIFY_TOKEN": "   "},
+    ):
+        partial = make_settings(**options)
+        assert partial.ig_enabled is False
+        assert "instagram=not configured" in partial.describe()
+
+    # Blank optional values are fine.
+    blank = make_settings(
+        IG_ACCESS_TOKEN=IG_TOKEN, IG_VERIFY_TOKEN=VERIFY_TOKEN, IG_APP_SECRET="  ", IG_ALLOWED_SENDER_ID="  "
+    )
+    assert blank.ig_enabled is True and blank.ig_app_secret == "" and blank.ig_allowed_sender_id == ""
+
+
+def test_webhook_service_enabled_flag_requires_both_tokens():
+    assert InstagramWebhook(settings=make_settings(IG_ACCESS_TOKEN=IG_TOKEN)).enabled is False
+    assert InstagramWebhook(settings=make_settings(IG_VERIFY_TOKEN=VERIFY_TOKEN)).enabled is False
+    both = InstagramWebhook(settings=make_settings(IG_ACCESS_TOKEN=IG_TOKEN, IG_VERIFY_TOKEN=VERIFY_TOKEN))
+    assert both.enabled is True
+
+
+# --------------------------------------------------------------------------- signature + parsing
+def test_verify_signature_checks_the_hmac_of_the_raw_body():
+    body = b'{"object":"instagram"}'
+    good = sign(body)
+    assert good.startswith("sha256=")
+    assert verify_signature(APP_SECRET, body, good) is True
+    assert verify_signature(APP_SECRET, body, good.upper().replace("SHA256=", "sha256=")) is True
+    # Wrong body, wrong secret, malformed or missing header, prefix-only header.
+    assert verify_signature(APP_SECRET, body + b" ", good) is False
+    assert verify_signature(APP_SECRET, body, sign(body, "other-secret")) is False
+    assert verify_signature(APP_SECRET, body, good[len("sha256="):]) is False
+    assert verify_signature(APP_SECRET, body, "sha1=abcdef") is False
+    assert verify_signature(APP_SECRET, body, "") is False
+    assert verify_signature(APP_SECRET, body, None) is False
+    assert verify_signature(APP_SECRET, body, "sha256=") is False
+    # No app secret configured means signature checking is off.
+    assert verify_signature("", body, "") is True
+    assert verify_signature("  ", body, None) is True
+
+
+def test_parse_direct_messages_extracts_only_answerable_text_dms():
+    payload = {
+        "object": "instagram",
+        "entry": [
+            {
+                "id": ACCOUNT_ID,
+                "messaging": [
+                    dm_event(SENDER, "  first   message ", mid="mid.1"),
+                    dm_event(SENDER, "echo from the bot itself", mid="mid.echo", is_echo=True),
+                    dm_event(SENDER, "", mid="mid.empty"),
+                    dm_event(SENDER, "   ", mid="mid.blank"),
+                    dm_event(SENDER, None, mid="mid.attach", attachments=[{"type": "image", "payload": {"url": "x"}}]),
+                    {"sender": {"id": SENDER}, "recipient": {"id": ACCOUNT_ID}, "read": {"mid": "mid.1"}},
+                    {"sender": {"id": SENDER}, "recipient": {"id": ACCOUNT_ID}, "reaction": {"mid": "mid.1", "emoji": "love"}},
+                    {"recipient": {"id": ACCOUNT_ID}, "message": {"mid": "mid.nosender", "text": "who"}},
+                    {"sender": {"id": SENDER}, "recipient": {"id": ACCOUNT_ID}, "message": {"mid": "mid.nontext", "text": 42}},
+                    "not-an-event",
+                    None,
+                    dm_event(SENDER, "first message", mid="mid.1"),  # duplicate delivery of mid.1
+                ],
+            },
+            "not-an-entry",
+            {"id": ACCOUNT_ID, "messaging": "not-a-list"},
+            {"id": ACCOUNT_ID},
+        ],
+    }
+    messages = parse_direct_messages(payload)
+    assert len(messages) == 1
+    only = messages[0]
+    assert only.sender_id == SENDER
+    assert only.text == "first message"
+    assert only.recipient_id == ACCOUNT_ID
+    assert only.message_id == "mid.1"
+
+
+def test_parse_direct_messages_without_mid_are_not_deduplicated():
+    payload = dm_payload(
+        {"sender": {"id": SENDER}, "recipient": {"id": ACCOUNT_ID}, "message": {"text": "one"}},
+        {"sender": {"id": SENDER}, "recipient": {"id": ACCOUNT_ID}, "message": {"text": "two"}},
+    )
+    assert [message.text for message in parse_direct_messages(payload)] == ["one", "two"]
+
+
+def test_parse_direct_messages_enforces_allowed_sender_id():
+    payload = dm_payload(
+        dm_event(SENDER, "from me", mid="mid.a"),
+        dm_event(OTHER_SENDER, "from a stranger", mid="mid.b"),
+        dm_event("  " + SENDER + "  ", "padded id", mid="mid.c"),
+    )
+    allowed = parse_direct_messages(payload, allowed_sender_id=SENDER)
+    assert [(message.sender_id, message.text) for message in allowed] == [
+        (SENDER, "from me"), (SENDER, "padded id"),
+    ]
+    # No restriction when the allowlist is unset or blank.
+    assert len(parse_direct_messages(payload)) == 3
+    assert len(parse_direct_messages(payload, allowed_sender_id="   ")) == 3
+    assert len(parse_direct_messages(payload, allowed_sender_id=OTHER_SENDER)) == 1
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [None, [], "text", 5, {}, {"entry": None}, {"entry": {}}, {"entry": [None, 3, {"messaging": "x"}]},
+     {"entry": [{"messaging": [None, "x", {"sender": "not-a-dict", "message": {"text": "hi"}}]}]},
+     {"entry": [{"messaging": [{"sender": {"id": None}, "message": {"text": "hi"}}]}]}],
+)
+def test_parse_direct_messages_tolerates_malformed_payloads(payload):
+    assert parse_direct_messages(payload) == []
+
+
+def test_outgoing_text_normalizes_whitespace_and_truncates_to_instagram_limit():
+    assert outgoing_text(None) == ""
+    assert outgoing_text("  Good   evening,\n sir.  ") == "Good evening, sir."
+    short = "a" * MAX_TEXT_CHARS
+    assert outgoing_text(short) == short
+    long = outgoing_text("word " * 400)
+    assert len(long) == MAX_TEXT_CHARS
+    assert long.endswith("...") and "   " not in long
+
+
+# --------------------------------------------------------------------------- GET verification
+def test_get_verification_returns_the_challenge_for_the_right_token():
+    client, _ = make_client()
+    response = client.get(
+        VERIFY_URL,
+        params={"hub.mode": "subscribe", "hub.verify_token": VERIFY_TOKEN, "hub.challenge": "challenge-12345"},
+    )
+    assert response.status_code == 200
+    assert response.text == "challenge-12345"
+
+
+@pytest.mark.parametrize(
+    "params",
+    [
+        {"hub.mode": "subscribe", "hub.verify_token": "wrong-token", "hub.challenge": "c"},
+        {"hub.mode": "unsubscribe", "hub.verify_token": VERIFY_TOKEN, "hub.challenge": "c"},
+        {"hub.mode": "SUBSCRIBE", "hub.verify_token": VERIFY_TOKEN, "hub.challenge": "c"},
+        {"hub.mode": "subscribe", "hub.challenge": "c"},
+        {"hub.verify_token": VERIFY_TOKEN, "hub.challenge": "c"},
+        {"hub.mode": "subscribe", "hub.verify_token": VERIFY_TOKEN + "x", "hub.challenge": "c"},
+        {"hub.mode": "subscribe", "hub.verify_token": "", "hub.challenge": "c"},
+        {},
+    ],
+)
+def test_get_verification_rejects_wrong_mode_token_or_missing_params(params):
+    client, _ = make_client()
+    response = client.get(VERIFY_URL, params=params)
+    assert response.status_code == 403
+    assert response.json()["ok"] is False
+    assert "challenge" not in response.text
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"IG_ACCESS_TOKEN": None},
+        {"IG_VERIFY_TOKEN": None},
+        {"IG_ACCESS_TOKEN": None, "IG_VERIFY_TOKEN": None},
+        {"IG_ACCESS_TOKEN": "", "IG_VERIFY_TOKEN": ""},
+        {"IG_ACCESS_TOKEN": "   ", "IG_VERIFY_TOKEN": "   "},
+    ],
+)
+def test_instagram_routes_are_disabled_cleanly_without_both_tokens(overrides):
+    brain, graph, sip = FakeBrain(), FakeGraph(), FakeSip()
+    client, _ = make_client(brain=brain, graph=graph, sip=sip, **overrides)
+
+    verified = client.get(
+        VERIFY_URL,
+        params={"hub.mode": "subscribe", "hub.verify_token": VERIFY_TOKEN, "hub.challenge": "c"},
+    )
+    assert verified.status_code == 403
+    assert verified.json()["error"] == "instagram_disabled"
+
+    posted = post_dm(client, dm_payload(dm_event()))
+    assert posted.status_code == 403
+    assert posted.json()["error"] == "instagram_disabled"
+    assert brain.calls == [] and graph.calls == []
+
+    # SIP and the existing HTTP API are completely unaffected.
+    health = client.get("/health")
+    assert health.status_code == 200 and health.json()["ok"] is True
+    call = client.post("/call", json={"message": "Hello sir"}, headers={"X-Trigger-Secret": SECRET})
+    assert call.status_code == 200
+    assert sip.placed == [("sip:owner@sip.linphone.org", "Hello sir")]
+
+
+# --------------------------------------------------------------------------- POST: ignored events
+def test_post_ignores_echo_messages_from_the_bot():
+    brain, graph = FakeBrain(), FakeGraph()
+    client, app = make_client(brain=brain, graph=graph)
+    payload = dm_payload(dm_event(SENDER, "Echo of the bot's own reply", mid="mid.echo", is_echo=True))
+    response = post_dm(client, payload)
+    assert response.status_code == 200
+    assert response.json()["status"] == "ignored"
+    assert brain.calls == [] and graph.calls == []
+    assert app.state.instagram.history_for(SENDER) == []
+
+
+def test_post_ignores_empty_non_text_events_and_mixed_payloads_answer_only_real_dms():
+    brain, graph = FakeBrain(["Only the real DM is answered, sir."]), FakeGraph()
+    client, _ = make_client(brain=brain, graph=graph)
+    events = [
+        dm_event(SENDER, "", mid="mid.empty"),
+        dm_event(SENDER, "   ", mid="mid.blank"),
+        dm_event(SENDER, None, mid="mid.attachment", attachments=[{"type": "share", "payload": {"url": "x"}}]),
+        {"sender": {"id": SENDER}, "recipient": {"id": ACCOUNT_ID}, "read": {"mid": "mid.x"}},
+        {"sender": {"id": SENDER}, "recipient": {"id": ACCOUNT_ID}, "message": {"mid": "mid.echo", "is_echo": True, "text": "echo"}},
+        dm_event(SENDER, "real question", mid="mid.real"),
+    ]
+    response = post_dm(client, dm_payload(*events))
+    assert response.status_code == 200
+    assert response.json() == {"ok": True, "status": "accepted", "messages": 1}
+    assert [call[1] for call in brain.calls] == ["real question"]
+    assert len(graph.calls) == 1 and graph.calls[0]["json"]["message"]["text"] == "Only the real DM is answered, sir."
+
+    # A payload with nothing answerable is acknowledged with 200 so Meta does not retry it.
+    ignored = post_dm(client, dm_payload(dm_event(SENDER, "echo", mid="mid.e2", is_echo=True)))
+    assert ignored.status_code == 200 and ignored.json()["status"] == "ignored"
+    assert len(brain.calls) == 1 and len(graph.calls) == 1
+
+
+# --------------------------------------------------------------------------- POST: the happy path
+def test_post_dm_replies_through_the_brain_and_the_graph_api():
+    brain = FakeBrain(["Good evening, sir. How may I help?"])
+    graph = FakeGraph()
+    client, _ = make_client(brain=brain, graph=graph)
+
+    response = post_dm(client, dm_payload(dm_event(SENDER, "  hello   JARVIS ", mid="mid.1")))
+
+    assert response.status_code == 200
+    assert response.json() == {"ok": True, "status": "accepted", "messages": 1}
+    # Brain receives the normalized text and an empty history on the first message.
+    assert brain.calls == [([], "hello JARVIS")]
+    assert len(graph.calls) == 1
+    sent = graph.calls[0]
+    assert sent["url"] == "https://graph.facebook.com/v25.0/me/messages" == SEND_MESSAGES_URL
+    assert sent["headers"]["Authorization"] == f"Bearer {IG_TOKEN}"
+    assert sent["headers"]["Content-Type"] == "application/json"
+    assert sent["json"] == {"recipient": {"id": SENDER}, "message": {"text": "Good evening, sir. How may I help?"}}
+
+
+def test_post_enforces_ig_allowed_sender_id():
+    brain, graph = FakeBrain(["At your service, sir."]), FakeGraph()
+    client, _ = make_client(brain=brain, graph=graph, IG_ALLOWED_SENDER_ID=SENDER)
+
+    stranger = post_dm(client, dm_payload(dm_event(OTHER_SENDER, "open chrome on the laptop", mid="mid.stranger")))
+    assert stranger.status_code == 200
+    assert stranger.json()["status"] == "ignored"
+    assert brain.calls == [] and graph.calls == []
+
+    owner = post_dm(client, dm_payload(dm_event(SENDER, "open chrome on the laptop", mid="mid.owner")))
+    assert owner.status_code == 200 and owner.json()["status"] == "accepted"
+    assert [call[1] for call in brain.calls] == ["open chrome on the laptop"]
+    assert graph.calls[0]["json"]["recipient"] == {"id": SENDER}
+    assert graph.calls[0]["json"]["message"] == {"text": "At your service, sir."}
+
+
+def test_post_keeps_a_short_per_sender_history_of_the_last_six_turns():
+    brain, graph = FakeBrain(), FakeGraph()
+    client, _ = make_client(brain=brain, graph=graph)
+
+    total = MAX_HISTORY_TURNS + 3  # 9 turns: the oldest 3 must be dropped by the end
+    for index in range(total):
+        response = post_dm(client, dm_payload(dm_event(SENDER, f"message {index}", mid=f"mid.{index}")))
+        assert response.status_code == 200 and response.json()["status"] == "accepted"
+
+    assert [call[1] for call in brain.calls] == [f"message {index}" for index in range(total)]
+    for index, (history, _text) in enumerate(brain.calls):
+        first_kept = max(0, index - MAX_HISTORY_TURNS)
+        expected = [
+            item
+            for turn in range(first_kept, index)
+            for item in (
+                {"role": "user", "content": f"message {turn}"},
+                {"role": "assistant", "content": f"Reply to message {turn}, sir."},
+            )
+        ]
+        assert history == expected
+        assert all(item["role"] in ("user", "assistant") for item in history)
+    # The most recent call carries exactly the last 6 complete turns (12 messages).
+    # Nine turns have been sent; the ninth call still sees the six turns that preceded it.
+    last_history = brain.calls[-1][0]
+    assert len(last_history) == 2 * MAX_HISTORY_TURNS
+    assert last_history[0] == {"role": "user", "content": "message 2"}
+    assert last_history[-1] == {"role": "assistant", "content": "Reply to message 7, sir."}
+    assert len(graph.calls) == total
+
+    # A different sender starts with a clean history and does not disturb the first sender's.
+    post_dm(client, dm_payload(dm_event(OTHER_SENDER, "who are you?", mid="mid.other")))
+    assert brain.calls[-1] == ([], "who are you?")
+    post_dm(client, dm_payload(dm_event(SENDER, "message 9", mid="mid.9")))
+    final_history = brain.calls[-1][0]
+    assert [item["content"] for item in final_history if item["role"] == "user"] == [
+        "message 3", "message 4", "message 5", "message 6", "message 7", "message 8",
+    ]
+    assert final_history[-1] == {"role": "assistant", "content": "Reply to message 8, sir."}
+    assert len(final_history) == 2 * MAX_HISTORY_TURNS
+
+
+def test_post_trims_replies_to_the_instagram_text_limit():
+    long_reply = "This is a long reply. " * 80  # well over 1000 characters
+    brain = FakeBrain([long_reply])
+    graph = FakeGraph()
+    client, _ = make_client(brain=brain, graph=graph)
+    response = post_dm(client, dm_payload(dm_event(SENDER, "tell me everything", mid="mid.1")))
+    assert response.status_code == 200
+    sent_text = graph.calls[0]["json"]["message"]["text"]
+    assert len(sent_text) == MAX_TEXT_CHARS
+    assert sent_text.endswith("...")
+    # The stored history matches what was actually sent, so the model sees its real message.
+    assert brain.calls[0][0] == []
+    assert client.app.state.instagram.history_for(SENDER)[-1] == {"role": "assistant", "content": sent_text}
+
+
+# --------------------------------------------------------------------------- POST: signature and payload errors
+def test_post_verifies_x_hub_signature_when_ig_app_secret_is_set():
+    brain, graph = FakeBrain(["Verified reply, sir."]), FakeGraph()
+    client, _ = make_client(brain=brain, graph=graph, IG_APP_SECRET=APP_SECRET)
+    payload = dm_payload(dm_event(SENDER, "hello", mid="mid.1"))
+    body = json.dumps(payload).encode("utf-8")
+
+    # Missing, wrong-secret and wrong-body signatures are all rejected before any work is done.
+    for headers in (
+        {"Content-Type": "application/json"},
+        {"Content-Type": "application/json", "X-Hub-Signature-256": ""},
+        {"Content-Type": "application/json", "X-Hub-Signature-256": "sha256=" + "0" * 64},
+        {"Content-Type": "application/json", "X-Hub-Signature-256": sign(body, "other-secret")},
+        {"Content-Type": "application/json", "X-Hub-Signature-256": sign(body + b"x")},
+    ):
+        rejected = client.post(VERIFY_URL, content=body, headers=headers)
+        assert rejected.status_code == 403
+        assert rejected.json()["error"] == "invalid_signature"
+    assert brain.calls == [] and graph.calls == []
+
+    accepted = client.post(
+        VERIFY_URL, content=body,
+        headers={"Content-Type": "application/json", "X-Hub-Signature-256": sign(body)},
+    )
+    assert accepted.status_code == 200 and accepted.json()["status"] == "accepted"
+    assert [call[1] for call in brain.calls] == ["hello"]
+    assert graph.calls[0]["json"]["message"]["text"] == "Verified reply, sir."
+
+
+def test_post_without_app_secret_does_not_require_a_signature():
+    brain, graph = FakeBrain(["No signature needed, sir."]), FakeGraph()
+    client, _ = make_client(brain=brain, graph=graph, IG_APP_SECRET=None)
+    response = client.post(VERIFY_URL, json=dm_payload(dm_event(SENDER, "hello", mid="mid.1")))
+    assert response.status_code == 200 and response.json()["status"] == "accepted"
+    assert graph.calls[0]["json"]["message"]["text"] == "No signature needed, sir."
+
+
+@pytest.mark.parametrize("body", [b"not json at all", b"{", b"\xff\xfe", b""])
+def test_post_rejects_an_invalid_or_empty_json_body(body):
+    brain, graph = FakeBrain(), FakeGraph()
+    client, _ = make_client(brain=brain, graph=graph)
+    response = client.post(VERIFY_URL, content=body, headers={"Content-Type": "application/json"})
+    assert response.status_code == 400
+    assert response.json()["error"] == "invalid_payload"
+    assert brain.calls == [] and graph.calls == []
+
+
+# --------------------------------------------------------------------------- POST: failures
+def test_brain_failure_is_acknowledged_without_sending_or_remembering():
+    brain = FakeBrain(error=BrainError("Groq is rate limited right now, sir."))
+    graph = FakeGraph()
+    client, app = make_client(brain=brain, graph=graph)
+
+    response = post_dm(client, dm_payload(dm_event(SENDER, "hello", mid="mid.1")))
+    assert response.status_code == 200 and response.json()["status"] == "accepted"
+    assert len(brain.calls) == 1
+    assert graph.calls == []
+    assert app.state.instagram.history_for(SENDER) == []
+
+    # A later successful exchange starts from a clean history again.
+    brain.error = None
+    brain.replies = ["Back online, sir."]
+    post_dm(client, dm_payload(dm_event(SENDER, "are you there?", mid="mid.2")))
+    assert brain.calls[-1] == ([], "are you there?")
+    assert graph.calls[0]["json"]["message"]["text"] == "Back online, sir."
+
+
+def test_blank_brain_reply_is_not_sent_or_remembered():
+    brain, graph = FakeBrain(["   "]), FakeGraph()
+    client, app = make_client(brain=brain, graph=graph)
+    response = post_dm(client, dm_payload(dm_event(SENDER, "hello", mid="mid.1")))
+    assert response.status_code == 200
+    assert graph.calls == []
+    assert app.state.instagram.history_for(SENDER) == []
+
+
+def test_graph_api_rejection_or_network_error_is_handled_and_the_turn_is_not_remembered():
+    brain, graph = FakeBrain(["First try, sir.", "Second try, sir."]), FakeGraph(status_code=500)
+    client, app = make_client(brain=brain, graph=graph)
+
+    rejected = post_dm(client, dm_payload(dm_event(SENDER, "hello", mid="mid.1")))
+    assert rejected.status_code == 200 and rejected.json()["status"] == "accepted"
+    assert len(graph.calls) == 1
+    # The reply never reached the user, so it is not fed back to the model as conversation history.
+    assert app.state.instagram.history_for(SENDER) == []
+
+    # A network error is also swallowed: the webhook still answers 200 and nothing crashes.
+    graph.error = httpx.ConnectError("graph unreachable")
+    graph.status_code = 200
+    errored = post_dm(client, dm_payload(dm_event(SENDER, "hello again", mid="mid.2")))
+    assert errored.status_code == 200 and errored.json()["status"] == "accepted"
+    assert brain.calls[-1] == ([], "hello again")
+    assert app.state.instagram.history_for(SENDER) == []
+
+    # Once the Graph API recovers the next exchange is remembered normally.
+    graph.error = None
+    brain.replies = ["Third time lucky, sir."]
+    ok = post_dm(client, dm_payload(dm_event(SENDER, "third time", mid="mid.3")))
+    assert ok.status_code == 200
+    assert graph.calls[-1]["json"]["message"]["text"] == "Third time lucky, sir."
+    assert app.state.instagram.history_for(SENDER) == [
+        {"role": "user", "content": "third time"},
+        {"role": "assistant", "content": "Third time lucky, sir."},
+    ]
+
+
+def test_send_message_returns_false_when_unconfigured_or_without_token():
+    webhook = InstagramWebhook(settings=make_settings(), brain=FakeBrain(), http_client=FakeGraph())
+
+    assert asyncio.run(webhook.send_message(SENDER, "hello")) is False
+    assert asyncio.run(webhook.process(dm_payload(dm_event()))) == 0  # disabled service does not think either
+
+
+# --------------------------------------------------------------------------- shared brain end-to-end
+def _chat_response(content=None, tool_calls=None) -> httpx.Response:
+    message: dict = {"role": "assistant", "content": content}
+    if tool_calls:
+        message["tool_calls"] = tool_calls
+    return httpx.Response(200, json={"choices": [{"index": 0, "message": message, "finish_reason": "stop"}]})
+
+
+def _pc_call(arguments: dict) -> dict:
+    return {"id": "call_pc_1", "type": "function", "function": {"name": "pc_command", "arguments": json.dumps(arguments)}}
+
+
+async def test_webhook_shares_the_real_brain_with_pc_bridge_and_groq_fallback():
+    """End to end: DM -> webhook -> JarvisBrain -> pc_command -> pc_bridge -> Graph API reply.
+
+    The primary Groq model is rate-limited (429), so the brain's fallback model answers and asks
+    for the pc_bridge tool, exactly as it would during a SIP call.
+    """
+    seen: dict = {"groq_models": [], "bridge": [], "graph": [], "tool_results": []}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if request.url.host == "graph.facebook.com":
+            seen["graph"].append({
+                "path": request.url.path,
+                "authorization": request.headers.get("authorization"),
+                "body": json.loads(request.content),
+            })
+            return httpx.Response(200, json={"recipient_id": SENDER, "message_id": "mid.sent"})
+        if url.startswith(BRIDGE_URL):
+            seen["bridge"].append({
+                "authorization": request.headers.get("authorization"),
+                "body": json.loads(request.content),
+            })
+            return httpx.Response(200, json={"message": "Opened chrome."})
+        if request.url.path.endswith("/chat/completions"):
+            payload = json.loads(request.content)
+            seen["groq_models"].append(payload["model"])
+            if payload["model"] == "openai/gpt-oss-20b":
+                return httpx.Response(429, json={"error": {"message": "Rate limit reached"}})
+            last = payload["messages"][-1]
+            if last["role"] == "user":
+                return _chat_response(None, [_pc_call({"action": "open_app", "target": "Google Chrome", "text": ""})])
+            seen["tool_results"].append(json.loads(last["content"]))
+            return _chat_response("Opening Chrome on your laptop now, sir.")
+        raise AssertionError(f"unexpected request {url}")
+
+    settings = make_settings(
+        TRIGGER_SECRET=SECRET, IG_ACCESS_TOKEN=IG_TOKEN, IG_VERIFY_TOKEN=VERIFY_TOKEN,
+        IG_ALLOWED_SENDER_ID=SENDER, PC_BRIDGE_URL=BRIDGE_URL, PC_BRIDGE_TOKEN="bridge-secret",
+    )
+    shared_http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    brain = JarvisBrain(
+        groq_api_key="gsk-test",
+        chat_model=settings.groq_chat_model,
+        fallback_models=settings.groq_fallback_models,
+        stt_model=settings.groq_stt_model,
+        pc_bridge_url=settings.pc_bridge_url,
+        pc_bridge_token=settings.pc_bridge_token,
+        client=shared_http,
+        clock=lambda: datetime(2026, 12, 30, 9, 30),
+    )
+    assert brain.model_chain == ["openai/gpt-oss-20b", "openai/gpt-oss-120b", "qwen/qwen3.8-27b"]
+    app = create_app(settings=settings, client=None, brain=brain, http_client=shared_http)
+    client = TestClient(app)
+
+    accepted = post_dm(client, dm_payload(dm_event(SENDER, "open chrome on my laptop", mid="mid.1")))
+    assert accepted.status_code == 200 and accepted.json()["status"] == "accepted"
+
+    # The 429 on the primary model switched straight to the fallback model, which called pc_command.
+    assert seen["groq_models"] == [
+        "openai/gpt-oss-20b", "openai/gpt-oss-120b", "openai/gpt-oss-20b", "openai/gpt-oss-120b",
+    ]
+    assert seen["bridge"] == [
+        {"authorization": "Bearer bridge-secret", "body": {"action": "open_app", "target": "chrome", "text": ""}}
+    ]
+    assert len(seen["tool_results"]) == 1 and seen["tool_results"][0]["ok"] is True
+    # The reply went back to Instagram with the system-user token.
+    assert len(seen["graph"]) == 1
+    assert seen["graph"][0]["path"] == "/v25.0/me/messages"
+    assert seen["graph"][0]["authorization"] == f"Bearer {IG_TOKEN}"
+    assert seen["graph"][0]["body"] == {
+        "recipient": {"id": SENDER},
+        "message": {"text": "Opening Chrome on your laptop now, sir."},
+    }
+    # And the exchange is kept in the per-sender history for the next DM.
+    assert app.state.instagram.history_for(SENDER) == [
+        {"role": "user", "content": "open chrome on my laptop"},
+        {"role": "assistant", "content": "Opening Chrome on your laptop now, sir."},
+    ]
+    await shared_http.aclose()

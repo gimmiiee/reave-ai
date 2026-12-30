@@ -119,6 +119,16 @@ class Settings:
     pc_bridge_url: str = ""
     pc_bridge_token: str = field(default="", repr=False)
 
+    # --- Optional: Instagram DM webhook (Meta Messenger Platform / Graph API) ---
+    # Permanent system-user token used to send DM replies. Never logged or returned by the API.
+    ig_access_token: str = field(default="", repr=False)
+    # Secret string Meta echoes back during GET /webhook/instagram verification.
+    ig_verify_token: str = field(default="", repr=False)
+    # Optional: when set, every POST must carry a valid X-Hub-Signature-256 HMAC of the raw body.
+    ig_app_secret: str = field(default="", repr=False)
+    # Optional: the only Instagram-scoped sender ID allowed to trigger JARVIS (and pc_bridge).
+    ig_allowed_sender_id: str = ""
+
     # --- HTTP trigger API ---
     trigger_secret: str = field(default="", repr=False)
     http_host: str = "0.0.0.0"
@@ -154,6 +164,11 @@ class Settings:
         return self.pc_bridge_token
 
     @property
+    def ig_enabled(self) -> bool:
+        """Instagram DM webhook is active only when both the send token and verify token are set."""
+        return bool(self.ig_access_token and self.ig_verify_token)
+
+    @property
     def account_id_uri(self) -> str:
         return f"sip:{self.sip_username}@{self.sip_domain}"
 
@@ -172,6 +187,7 @@ class Settings:
     def describe(self) -> str:
         """A secret-free summary suitable for logs."""
         bridge = "configured" if (self.pc_bridge_url and self.pc_bridge_token) else "not configured"
+        instagram = "configured" if self.ig_enabled else "not configured"
         return (
             f"account={self.account_id_uri} transport={self.sip_transport}:{self.sip_effective_port} "
             f"registrar={self.registrar_uri} target={self.user_sip_uri} reminder_target={self.target_sip_uri} "
@@ -180,7 +196,8 @@ class Settings:
             f"fish_model={self.fish_model} fish_format={self.fish_format} pc_bridge={bridge} "
             f"http={self.http_host}:{self.http_port} vad_silence_ms={self.vad_silence_ms} "
             f"ack={'on' if self.ack_enabled else 'off'} barge_in={'on' if self.barge_in else 'off'} "
-            f"local_timezone={self.local_timezone} email_state={self.email_state_path}"
+            f"local_timezone={self.local_timezone} email_state={self.email_state_path} "
+            f"instagram={instagram}"
         )
 
     # ------------------------------------------------------------------ loading
@@ -244,6 +261,10 @@ class Settings:
             pc_bridge_url=_env(env, "PC_BRIDGE_URL").rstrip("/"),
             # PC_BRIDGE_TOKEN is preferred; PC_BRIDGE_KEY is accepted as an older alias.
             pc_bridge_token=_env(env, "PC_BRIDGE_TOKEN") or _env(env, "PC_BRIDGE_KEY"),
+            ig_access_token=_env(env, "IG_ACCESS_TOKEN"),
+            ig_verify_token=_env(env, "IG_VERIFY_TOKEN"),
+            ig_app_secret=_env(env, "IG_APP_SECRET"),
+            ig_allowed_sender_id=_env(env, "IG_ALLOWED_SENDER_ID"),
             trigger_secret=trigger_secret,
             http_host=_env(env, "HTTP_HOST", "0.0.0.0") or "0.0.0.0",
             http_port=_number(env, "HTTP_PORT", 8080, int, 1, 65535),
