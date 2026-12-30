@@ -5,6 +5,7 @@ import hashlib
 import hmac
 import json
 from datetime import datetime
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -12,10 +13,14 @@ from fastapi.testclient import TestClient
 
 from app.brain import BrainError, JarvisBrain
 from app.instagram import (
+    GROQ_CHAT_COMPLETIONS_URL,
+    MAX_GUEST_REPLY_CHARS,
     MAX_HISTORY_TURNS,
     MAX_TEXT_CHARS,
     SEND_MESSAGES_URL,
+    DirectMessage,
     InstagramWebhook,
+    guest_reply_text,
     outgoing_text,
     parse_direct_messages,
     verify_signature,
@@ -669,3 +674,129 @@ async def test_webhook_shares_the_real_brain_with_pc_bridge_and_groq_fallback():
         {"role": "assistant", "content": "Opening Chrome on your laptop now, sir."},
     ]
     await shared_http.aclose()
+
+
+# --------------------------------------------------------------------------- guest mode: live browser search
+class RecordingHTTP:
+    """Fake async HTTP client that records every POST and returns canned responses in order."""
+
+    def __init__(self, *responses) -> None:
+        self.responses = list(responses)
+        self.calls: list[dict] = []
+
+    async def post(self, url, headers=None, json=None):
+        self.calls.append({"url": url, "headers": dict(headers or {}), "json": json})
+        item = self.responses.pop(0) if self.responses else httpx.Response(200, json={})
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+
+def groq_reply(content: str, status_code: int = 200) -> httpx.Response:
+    return httpx.Response(
+        status_code,
+        json={"choices": [{"index": 0, "message": {"role": "assistant", "content": content}, "finish_reason": "stop"}]},
+    )
+
+
+def guest_webhook(http, *, models: str = "", api_key: str = "gsk-guest-test") -> InstagramWebhook:
+    settings = SimpleNamespace(
+        ig_access_token=IG_TOKEN,
+        ig_guest_api_key=api_key,
+        ig_guest_models=models,
+    )
+    return InstagramWebhook(settings=settings, brain=None, http_client=http)
+
+
+def test_guest_llm_enables_browser_search_with_citations_disabled_for_both_gpt_oss_models(monkeypatch):
+    monkeypatch.delenv("IG_GUEST_MODELS", raising=False)
+    # The first model is rate-limited so the same call also walks the second guest model.
+    http = RecordingHTTP(
+        httpx.Response(429, json={"error": {"message": "Rate limit reached for model openai/gpt-oss-120b"}}),
+        groq_reply("It is sunny in Lahore right now, sir."),
+    )
+    webhook = guest_webhook(http)
+    assert webhook.guest_models == ["openai/gpt-oss-120b", "openai/gpt-oss-20b"]
+
+    reply = asyncio.run(webhook._call_guest_llm([], "what is the weather in Lahore?"))
+    assert reply == "It is sunny in Lahore right now, sir."
+
+    payloads = [call["json"] for call in http.calls]
+    assert [payload["model"] for payload in payloads] == ["openai/gpt-oss-120b", "openai/gpt-oss-20b"]
+    for payload in payloads:
+        assert payload["tools"] == [{"type": "browser_search"}]
+        assert payload["citation_options"] == "disabled"
+        assert "tool_choice" not in payload
+        assert payload["max_tokens"] == 350
+        assert payload["messages"][0]["role"] == "system"
+        assert payload["messages"][-1] == {"role": "user", "content": "what is the weather in Lahore?"}
+    # Guest mode still uses its own key and the Groq chat completions endpoint, with no extra keys.
+    assert all(call["url"] == GROQ_CHAT_COMPLETIONS_URL for call in http.calls)
+    assert all(call["headers"]["Authorization"] == "Bearer gsk-guest-test" for call in http.calls)
+
+
+def test_guest_llm_does_not_send_browser_search_to_non_gpt_oss_models():
+    http = RecordingHTTP(
+        httpx.Response(400, json={"error": {"message": "tool browser_search is not supported by this model"}}),
+        groq_reply("Back on a gpt-oss model, sir."),
+    )
+    webhook = guest_webhook(http, models="qwen/qwen3.8-27b, openai/gpt-oss-20b")
+    reply = asyncio.run(webhook._call_guest_llm([], "what is the latest news?"))
+    assert reply == "Back on a gpt-oss model, sir."
+
+    qwen_payload, gpt_payload = [call["json"] for call in http.calls]
+    assert qwen_payload["model"] == "qwen/qwen3.8-27b"
+    assert "tools" not in qwen_payload and "citation_options" not in qwen_payload
+    assert gpt_payload["model"] == "openai/gpt-oss-20b"
+    assert gpt_payload["tools"] == [{"type": "browser_search"}]
+    assert gpt_payload["citation_options"] == "disabled"
+
+
+def test_guest_reply_text_strips_link_clutter_and_stays_under_800_characters():
+    raw = (
+        "Here is the gist, sir: the launch is confirmed for Friday. "
+        "Read more at https://example.com/very/long/path?utm_source=x and "
+        "[the full report](https://example.com/report)."
+    )
+    cleaned = guest_reply_text(raw)
+    assert "http" not in cleaned and "example.com" not in cleaned and "](" not in cleaned
+    assert "the launch is confirmed for Friday" in cleaned
+    assert "the full report" in cleaned
+    assert len(cleaned) < MAX_GUEST_REPLY_CHARS
+
+    long_reply = " ".join(["Live updates are coming in from the city, sir."] * 40)
+    capped = guest_reply_text(long_reply)
+    assert len(capped) < MAX_GUEST_REPLY_CHARS
+    assert capped.endswith("...")
+    assert "  " not in capped
+    # Raw JSON is never sent to a guest as if it were a sentence.
+    assert guest_reply_text('{"answer": "json is not a DM"}') == ""
+    assert guest_reply_text("   ") == ""
+
+
+def test_guest_dm_with_live_search_reply_is_cleaned_and_capped_before_sending():
+    long_raw = (
+        "Here is what I found, sir: [the launch](https://example.com/launch) is confirmed for Friday, "
+        "and https://example.com/live has the running updates. "
+        + " ".join(["Traffic is heavy on the main road, sir."] * 30)
+    )
+    http = RecordingHTTP(
+        groq_reply(long_raw),
+        httpx.Response(200, json={"recipient_id": OTHER_SENDER, "message_id": "mid.sent"}),
+    )
+    webhook = guest_webhook(http, models="openai/gpt-oss-120b")
+
+    sent = asyncio.run(webhook._answer_guest(DirectMessage(sender_id=OTHER_SENDER, text="latest news?")))
+    assert sent is True
+
+    groq_call, graph_call = http.calls
+    assert groq_call["json"]["tools"] == [{"type": "browser_search"}]
+    assert groq_call["json"]["citation_options"] == "disabled"
+    assert graph_call["url"] == SEND_MESSAGES_URL
+    sent_text = graph_call["json"]["message"]["text"]
+    assert len(sent_text) < MAX_GUEST_REPLY_CHARS
+    assert "http" not in sent_text and "example.com" not in sent_text and "](" not in sent_text
+    assert sent_text.endswith("...")
+    # The next DM in this guest conversation sees the clean, capped reply, not raw link clutter.
+    history = webhook._guest_history[OTHER_SENDER]
+    assert history[-1] == {"role": "assistant", "content": sent_text}

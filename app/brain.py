@@ -28,9 +28,15 @@ ISLAMABAD_LON = 73.0479
 # Bias Whisper towards the caller's and assistant's names so "Ghilman" is not misheard.
 WHISPER_PROMPT = "Caller name is Ghilman (pronounced Ghilmaan). Assistant name is JARVIS."
 MAX_REPLY_CHARS = 700
-MAX_TOOL_ROUNDS = 3  # tool-calling rounds per turn; one final plain-answer round follows
+MAX_TOOL_ROUNDS = 3  # function-tool rounds per turn; one final round without function tools follows
 MAX_REMINDER_OPENER_CHARS = 240
 MAX_EMAIL_OPENER_CHARS = 240
+
+# Groq's built-in browser_search runs server-side (live internet search, no extra API key), so
+# JARVIS can answer "what is happening right now" questions without a second search provider.
+# Only the gpt-oss models support it; other fallback models must never be sent the tool.
+BROWSER_SEARCH_MODEL_NAMES = frozenset({"openai/gpt-oss-20b", "openai/gpt-oss-120b"})
+BROWSER_SEARCH_TOOL = {"type": "browser_search"}
 
 # The brief given to Groq when a reminder fires so the outbound call opens like a real person, not a robot.
 REMINDER_CALL_INSTRUCTION = (
@@ -256,6 +262,36 @@ def build_model_chain(primary: str, fallbacks: list[str] | tuple[str, ...] | Non
         if model and model != first and model not in chain:
             chain.append(model)
     return chain
+
+
+def supports_browser_search(model: Any) -> bool:
+    """True only for the Groq models that accept the built-in {"type": "browser_search"} tool."""
+    return str(model or "").strip().lower() in BROWSER_SEARCH_MODEL_NAMES
+
+
+def with_browser_search(payload: dict, model: Any) -> dict:
+    """Return a chat-completions payload with live browser_search enabled for a gpt-oss model.
+
+    For any other model (for example the qwen/qwen3.8-27b fallback) the payload is returned
+    unchanged, so an unsupported tool is never sent. Function tools already in the payload
+    (pc_bridge and the local phone tools) are kept as they are and browser_search is appended
+    after them; any earlier browser_search entry is replaced rather than duplicated.
+    citation_options is set to "disabled" so replies stay free of citation and link clutter
+    (which also suits spoken answers). The input payload is never mutated.
+    """
+    if not supports_browser_search(model):
+        return payload
+    existing = payload.get("tools")
+    tools = list(existing) if isinstance(existing, (list, tuple)) else []
+    tools = [
+        tool for tool in tools
+        if not (isinstance(tool, dict) and tool.get("type") == BROWSER_SEARCH_TOOL["type"])
+    ]
+    return {
+        **payload,
+        "tools": [*tools, dict(BROWSER_SEARCH_TOOL)],
+        "citation_options": "disabled",
+    }
 
 
 def _friendly_groq_error(status: int, detail: str, what: str) -> str:
@@ -519,7 +555,9 @@ class JarvisBrain:
             {"role": "user", "content": user_text},
         ]
         for round_index in range(MAX_TOOL_ROUNDS + 1):
-            # The first MAX_TOOL_ROUNDS rounds may call tools; the last round is always a plain answer.
+            # The first MAX_TOOL_ROUNDS rounds may call function tools; the last round forces a plain
+            # answer. (Groq's server-side browser_search is added per model inside _post and is
+            # never a client-side tool_call, so it does not affect this loop on gpt-oss models.)
             allow_tools = round_index < MAX_TOOL_ROUNDS
             payload: dict[str, Any] = {
                 "model": self.chat_model,
@@ -750,6 +788,11 @@ class JarvisBrain:
         while True:
             model = chain[model_index]
             body = json_body if model is None or json_body is None else {**json_body, "model": model}
+            if body is not None:
+                # Decided per attempt on the effective model: the primary gpt-oss calls and a
+                # gpt-oss fallback get browser_search, a non-gpt-oss fallback such as
+                # qwen/qwen3.8-27b does not. Speech recognition has no JSON body and is skipped.
+                body = with_browser_search(body, body.get("model"))
             rate_limited = False
             try:
                 response = await self._client.post(url, headers=headers, json=body, files=files, data=data)

@@ -175,11 +175,16 @@ async def test_reply_plain_and_payload_shape():
     assert payload["model"] == "openai/gpt-oss-20b"
     assert payload["temperature"] == 0.55
     assert payload["tool_choice"] == "auto"
-    assert [tool["function"]["name"] for tool in payload["tools"]] == [
+    # The 13 function tools stay first; Groq's server-side browser_search is appended after them
+    # so the gpt-oss chat model can look up live information, with citation clutter disabled.
+    assert [tool["function"]["name"] for tool in payload["tools"] if "function" in tool] == [
         "get_weather", "pc_command", "get_current_time", "web_search", "remember_fact", "forget_fact",
         "list_calendar_events", "create_calendar_event", "set_reminder", "list_reminders", "cancel_reminder",
         "check_emails", "send_email",
     ]
+    assert payload["tools"][-1] == {"type": "browser_search"}
+    assert sum(1 for tool in payload["tools"] if tool.get("type") == "browser_search") == 1
+    assert payload["citation_options"] == "disabled"
     roles = [message["role"] for message in payload["messages"]]
     assert roles == ["system", "user", "assistant", "user"]
     assert "Current date and time" in payload["messages"][0]["content"]
@@ -249,13 +254,13 @@ async def test_reply_pc_command_reaches_the_bridge():
     assert seen["body"] == {"action": "open_app", "target": "chrome", "text": ""}
 
 
-async def test_reply_stops_offering_tools_on_the_final_round():
+async def test_reply_stops_offering_function_tools_on_the_final_round():
     requests: list[dict] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         payload = json.loads(request.content)
         requests.append(payload)
-        # Keep asking for a tool; once tools are no longer offered the content field is used.
+        # Keep asking for a function tool; once it is no longer offered the content field is used.
         return chat_response("Fine weather, sir.", [tool_call("get_weather", {})])
 
     def weather_or_chat(request: httpx.Request) -> httpx.Response:
@@ -268,8 +273,17 @@ async def test_reply_stops_offering_tools_on_the_final_round():
     assert reply == "Fine weather, sir."
     assert MAX_TOOL_ROUNDS == 3
     assert len(requests) == MAX_TOOL_ROUNDS + 1  # 3 tool rounds, then one forced plain answer
-    assert all("tools" in payload for payload in requests[:-1])
-    assert "tools" not in requests[-1]
+    for payload in requests[:-1]:
+        assert payload["tool_choice"] == "auto"
+        assert any("function" in tool for tool in payload["tools"])
+        assert {"type": "browser_search"} in payload["tools"]
+        assert payload["citation_options"] == "disabled"
+    # The forced final round offers no function tool and no tool_choice; only Groq's server-side
+    # browser_search (which never comes back as a client-side tool_call) stays available.
+    final = requests[-1]
+    assert final["tools"] == [{"type": "browser_search"}]
+    assert "tool_choice" not in final
+    assert final["citation_options"] == "disabled"
 
 
 async def test_reply_retries_once_on_server_error(monkeypatch):
@@ -466,6 +480,9 @@ async def test_reply_rate_limit_switches_to_fallback_model_immediately_and_keeps
         k: v for k, v in first_fallback.items() if k != "model"
     }
     assert first_fallback["tool_choice"] == "auto" and first_fallback["tools"]
+    # Both gpt-oss models support browser_search, so the fallback keeps the live search tool too.
+    assert first_fallback["tools"][-1] == {"type": "browser_search"}
+    assert first_fallback["citation_options"] == "disabled"
     assert first_fallback["temperature"] == 0.55 and first_fallback["max_tokens"] == 450
     assert first_fallback["messages"][0]["role"] == "system"
     assert [m["content"] for m in first_fallback["messages"][1:]] == [
@@ -650,6 +667,97 @@ async def test_reply_empty_answer_raises():
     brain = make_brain(handler)
     with pytest.raises(BrainError):
         await brain.reply([], "hello")
+
+
+# --------------------------------------------------------------------------- live browser search
+def test_browser_search_helper_appends_to_existing_tools_and_gates_by_model():
+    from app.brain import BROWSER_SEARCH_TOOL, supports_browser_search, with_browser_search
+
+    assert supports_browser_search("openai/gpt-oss-20b")
+    assert supports_browser_search("openai/gpt-oss-120b")
+    assert supports_browser_search(" OpenAI/GPT-OSS-120B ")
+    assert not supports_browser_search("qwen/qwen3.8-27b")
+    assert not supports_browser_search("")
+    assert not supports_browser_search(None)
+
+    function_tools = [{"type": "function", "function": {"name": "pc_command"}}]
+    base = {"model": "openai/gpt-oss-120b", "messages": [], "tools": function_tools, "tool_choice": "auto"}
+    payload = with_browser_search(base, "openai/gpt-oss-120b")
+    assert payload["tools"] == [*function_tools, BROWSER_SEARCH_TOOL]
+    assert payload["tool_choice"] == "auto" and payload["model"] == "openai/gpt-oss-120b"
+    assert payload["citation_options"] == "disabled"
+    # The caller's payload is never mutated, and applying the helper twice does not duplicate the tool.
+    assert base["tools"] == function_tools and "citation_options" not in base
+    again = with_browser_search(payload, "openai/gpt-oss-120b")
+    assert again["tools"] == [*function_tools, BROWSER_SEARCH_TOOL]
+
+    # Without function tools browser_search is the only tool; non-gpt-oss models get nothing.
+    plain = {"model": "openai/gpt-oss-20b", "messages": []}
+    assert with_browser_search(plain, "openai/gpt-oss-20b")["tools"] == [{"type": "browser_search"}]
+    assert with_browser_search(plain, "openai/gpt-oss-20b")["citation_options"] == "disabled"
+    for model in ("qwen/qwen3.8-27b", "", None):
+        untouched = with_browser_search(plain, model)
+        assert untouched is plain
+        assert "tools" not in untouched and "citation_options" not in untouched
+
+
+async def test_reply_uses_browser_search_with_gpt_oss_120b_primary_and_no_client_tool_calls():
+    seen: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(json.loads(request.content))
+        # Groq executes browser_search server-side and returns the answer plus executed_tools.
+        return httpx.Response(200, json={"choices": [{"index": 0, "message": {
+            "role": "assistant",
+            "content": "The match ended two to one, sir.",
+            "executed_tools": [{"type": "browser_search", "search_results": {"results": []}}],
+        }, "finish_reason": "stop"}]})
+
+    brain = make_brain(handler, chat_model="openai/gpt-oss-120b")
+    reply = await brain.reply([], "who won the match?")
+    assert reply == "The match ended two to one, sir."
+    assert len(seen) == 1  # the server-side search needs no extra round-trip from the brain
+    payload = seen[0]
+    assert payload["model"] == "openai/gpt-oss-120b"
+    assert payload["tools"][-1] == {"type": "browser_search"}
+    assert payload["citation_options"] == "disabled"
+
+
+async def test_reply_drops_browser_search_when_falling_back_to_qwen(monkeypatch):
+    seen: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        seen.append(payload)
+        if payload["model"] == "openai/gpt-oss-20b":
+            return httpx.Response(429, json={"error": {"message": "Rate limit reached for model openai/gpt-oss-20b"}})
+        return chat_response("The latest headline is out, sir.")
+
+    import app.brain as brain_module
+
+    async def fake_sleep(seconds: float) -> None:
+        raise AssertionError("a fallback was available; nothing should sleep")
+
+    monkeypatch.setattr(brain_module.asyncio, "sleep", fake_sleep)
+    brain = make_brain(handler, fallback_models=["qwen/qwen3.8-27b"])
+    assert brain.model_chain == ["openai/gpt-oss-20b", "qwen/qwen3.8-27b"]
+    reply = await brain.reply([], "what is the latest news?")
+    assert reply == "The latest headline is out, sir."
+    primary, fallback = seen
+    # The primary gpt-oss call offers browser_search after the 13 function tools.
+    assert primary["model"] == "openai/gpt-oss-20b"
+    assert primary["tools"][-1] == {"type": "browser_search"}
+    assert any("function" in tool for tool in primary["tools"])
+    assert primary["citation_options"] == "disabled"
+    assert primary["tool_choice"] == "auto"
+    # qwen keeps the function tools (pc_bridge and phone tools) but never gets browser_search.
+    assert fallback["model"] == "qwen/qwen3.8-27b"
+    assert [tool["function"]["name"] for tool in fallback["tools"]] == [
+        tool["function"]["name"] for tool in primary["tools"] if "function" in tool
+    ]
+    assert len(fallback["tools"]) == 13
+    assert "citation_options" not in fallback
+    assert fallback["tool_choice"] == "auto"
 
 
 # --------------------------------------------------------------------------- tools
@@ -1046,7 +1154,9 @@ async def test_compose_reminder_opener_sends_message_and_pkt_time_to_groq():
     path, payload = seen[0]
     assert path == "/openai/v1/chat/completions"
     assert payload["model"] == "openai/gpt-oss-20b"
-    assert "tools" not in payload and "tool_choice" not in payload
+    # gpt-oss gets browser_search, but the tiny opener call never offers function tools or tool_choice.
+    assert payload["tools"] == [{"type": "browser_search"}] and "tool_choice" not in payload
+    assert payload["citation_options"] == "disabled"
     assert payload["temperature"] == 0.95
     assert payload["max_tokens"] == 90
     roles = [message["role"] for message in payload["messages"]]
@@ -1189,7 +1299,9 @@ async def test_compose_email_opener_sends_details_and_pkt_time_to_groq():
     path, payload = seen[0]
     assert path == "/openai/v1/chat/completions"
     assert payload["model"] == "openai/gpt-oss-20b"
-    assert "tools" not in payload and "tool_choice" not in payload
+    # gpt-oss gets browser_search, but the tiny opener call never offers function tools or tool_choice.
+    assert payload["tools"] == [{"type": "browser_search"}] and "tool_choice" not in payload
+    assert payload["citation_options"] == "disabled"
     assert payload["temperature"] == 0.95
     assert payload["max_tokens"] == 90
     roles = [message["role"] for message in payload["messages"]]

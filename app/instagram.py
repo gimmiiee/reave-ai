@@ -7,8 +7,8 @@ Two modes:
 - Owner mode (sender_id in comma-separated IG_ALLOWED_SENDER_ID): uses JarvisBrain with full
   pc_bridge laptop tools and personal context.
 - Guest mode (everyone else): uses a separate Groq API key (IG_GUEST_API_KEY) with
-  openai/gpt-oss-120b -> openai/gpt-oss-20b fallback, zero tools, no personal info, and a
-  per-user rate limit.
+  openai/gpt-oss-120b -> openai/gpt-oss-20b fallback, no function tools, no personal info,
+  live internet search through Groq's built-in browser_search tool, and a per-user rate limit.
 """
 
 from __future__ import annotations
@@ -25,7 +25,7 @@ from typing import Any
 
 import httpx
 
-from .brain import BrainError
+from .brain import BrainError, clean_reply, with_browser_search
 
 logger = logging.getLogger("jarvis.instagram")
 
@@ -38,10 +38,15 @@ DEFAULT_GUEST_MODELS = ("openai/gpt-oss-120b", "openai/gpt-oss-20b")
 GUEST_SYSTEM_PROMPT = (
     "You are JARVIS, an AI assistant built by Ghilman Muhammad and owned by GLIMAY Co., "
     "replying over Instagram Direct Messages. Keep replies friendly, clear, concise, and under "
-    "800 characters. You have no access to any private devices, files, emails, or personal accounts."
+    "800 characters. Use your live internet search whenever a question needs current "
+    "information, then answer in your own words. Write plain text only: never include links, "
+    "URLs, source lists or citations. You have no access to any private devices, files, emails, "
+    "or personal accounts."
 )
 GUEST_RATE_LIMIT_MAX = 10
 GUEST_RATE_LIMIT_WINDOW_SECONDS = 3600.0
+# Guest answers are kept strictly under this many characters (Instagram's own limit is 1000).
+MAX_GUEST_REPLY_CHARS = 800
 
 # Per-sender memory sent to the brain: the last 6 exchanges (12 messages: user + assistant).
 MAX_HISTORY_TURNS = 6
@@ -151,6 +156,26 @@ def outgoing_text(text: Any, limit: int = MAX_TEXT_CHARS) -> str:
     if len(cleaned) <= limit:
         return cleaned
     cut = cleaned[: max(1, limit - 3)].rstrip()
+    return cut + "..."
+
+
+def guest_reply_text(text: Any, limit: int = MAX_GUEST_REPLY_CHARS) -> str:
+    """Clean a guest-mode reply and keep it strictly under `limit` characters (800 by default).
+
+    Even with citation_options disabled the model may still write markdown links, bare URLs,
+    emoji or JSON; clean_reply turns the reply into plain prose (dropping URLs and link
+    targets, keeping link labels) and any JSON comes back empty. Long answers are cut on a word
+    boundary with an ellipsis so the ellipsis is counted inside the limit.
+    """
+    cleaned = clean_reply(text)
+    if limit <= 4 or len(cleaned) < limit:
+        return cleaned[: max(0, limit - 1)]
+    room = limit - 1 - 3  # leave room for "..." and stay under the limit
+    cut = cleaned[:room].rstrip()
+    if " " in cut:
+        cut = cut.rsplit(" ", 1)[0].rstrip()
+    if not cut:
+        cut = cleaned[:room].rstrip()
     return cut + "..."
 
 
@@ -312,11 +337,17 @@ class InstagramWebhook:
         }
 
         for model in self.guest_models:
-            payload = {
-                "model": model,
-                "messages": messages,
-                "max_tokens": 350,
-            }
+            # Live internet search through Groq's built-in browser_search (no extra API key),
+            # with citations disabled so the DM stays clean. with_browser_search only adds the
+            # tool for the gpt-oss models; any other configured guest model stays untouched.
+            payload = with_browser_search(
+                {
+                    "model": model,
+                    "messages": messages,
+                    "max_tokens": 350,
+                },
+                model,
+            )
             try:
                 if self._http is not None:
                     response = await self._http.post(
@@ -338,8 +369,11 @@ class InstagramWebhook:
                     data = response.json()
                     content = data["choices"][0]["message"]["content"]
                     if isinstance(content, str) and content.strip():
-                        logger.info("Guest DM answered using model %s", model)
-                        return content
+                        # Plain text, no link clutter, under 800 characters.
+                        text = guest_reply_text(content)
+                        if text:
+                            logger.info("Guest DM answered using model %s", model)
+                            return text
                 except Exception as exc:
                     logger.warning("Guest LLM response parse error on %s: %s", model, exc)
                     continue
