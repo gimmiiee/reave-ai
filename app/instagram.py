@@ -9,6 +9,9 @@ Two modes:
 - Guest mode (everyone else): uses a separate Groq API key (IG_GUEST_API_KEY) with
   openai/gpt-oss-120b -> openai/gpt-oss-20b fallback, no function tools, no personal info,
   live internet search through Groq's built-in browser_search tool, and a per-user rate limit.
+  Business inquiries from guests are detected in the generated text (no tool access) and the
+  owner gets one silent Instagram DM per lead. Guests also see seen/typing indicators and, if
+  Groq takes longer than ~6 seconds, one short "still thinking" placeholder DM.
 """
 
 from __future__ import annotations
@@ -18,6 +21,7 @@ import hashlib
 import hmac
 import logging
 import os
+import re
 import time
 from collections import deque
 from dataclasses import dataclass
@@ -41,12 +45,46 @@ GUEST_SYSTEM_PROMPT = (
     "800 characters. Use your live internet search whenever a question needs current "
     "information, then answer in your own words. Write plain text only: never include links, "
     "URLs, source lists or citations. You have no access to any private devices, files, emails, "
-    "or personal accounts."
+    "or personal accounts.\n\n"
+    "GLIMAY Co. is the company behind JARVIS and works with businesses on customer support, "
+    "BPO/outsourcing, and AI and digital agency services. When a guest asks about customer "
+    "support, BPO, outsourcing, pricing, hiring, or agency services for their business, briefly "
+    "explain what GLIMAY Co. does and naturally ask for their name, their business or website, "
+    "and their email so the team can follow up. Never invent prices or promises; say the team "
+    "will share the details. Keep it short and conversational, never pushy.\n\n"
+    "Hidden note (never mention it to the guest): when the guest shares an email or asks about "
+    "services for their business, end your reply with one tag on its own in exactly this form: "
+    "[LEAD: email=<their email, or none> | summary=<one short line about what they need>]. "
+    "Omit the tag for ordinary chat."
 )
 GUEST_RATE_LIMIT_MAX = 10
 GUEST_RATE_LIMIT_WINDOW_SECONDS = 3600.0
 # Guest answers are kept strictly under this many characters (Instagram's own limit is 1000).
 MAX_GUEST_REPLY_CHARS = 800
+
+# Smart lead capture: no tools are given to Guest mode; the generated text is checked instead.
+# A gpt-oss model may append a tiny tag such as "[LEAD: email=a@b.com | summary=...]" which is
+# parsed and stripped before the reply is sent. Plain regex detection also catches guests who
+# share an email or ask a clear business question without any tag.
+LEAD_TAG_RE = re.compile(r"\[\s*LEAD\b\s*[:\uff1a]?([^\]]*)\]", re.IGNORECASE | re.DOTALL)
+EMAIL_RE = re.compile(r"(?<![A-Za-z0-9._%+-])([A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)")
+BUSINESS_INQUIRY_RE = re.compile(
+    r"\b(?:customer\s+support|support\s+(?:team|agents?|service)|bpo|outsourc\w*|call\s+cent(?:er|re)|"
+    r"pric(?:e|es|ing)|quote|pricing\s+list|rates?|charges|budget|hir(?:e|ing)|recruit\w*|"
+    r"agenc(?:y|ies)|lead\s+generation|virtual\s+assistants?|staff\s+augmentation|"
+    r"back\s+office|data\s+entry|ai\s+(?:automation|agents?)|services?\s+for\s+(?:my|our)\s+"
+    r"(?:business|company|startup|brand|store|shop))\b",
+    re.IGNORECASE,
+)
+MAX_LEAD_SUMMARY_CHARS = 160
+# Lead alerts to the owner are deduplicated per (sender_id, email); this bounds that memory.
+MAX_TRACKED_LEADS = 500
+# If Groq has not answered after ~6 seconds a guest gets one short placeholder DM.
+TYPING_PLACEHOLDER_DELAY_SECONDS = 6.0
+TYPING_PLACEHOLDER_TEXT = "Give me just a second\u2014still thinking."
+# Instagram / Messenger sender actions accepted by _send_sender_action (sent to the same
+# /messages edge as replies, which is the endpoint this account's v27.0 token already uses).
+SENDER_ACTIONS = frozenset({"mark_seen", "typing_on", "typing_off"})
 
 # Per-sender memory sent to the brain: the last 6 exchanges (12 messages: user + assistant).
 MAX_HISTORY_TURNS = 6
@@ -179,6 +217,84 @@ def guest_reply_text(text: Any, limit: int = MAX_GUEST_REPLY_CHARS) -> str:
     return cut + "..."
 
 
+@dataclass(frozen=True)
+class GuestLead:
+    """A possible GLIMAY Co. business lead spotted in one guest exchange."""
+
+    sender_id: str
+    email: str
+    summary: str
+
+
+def _parse_lead_fields(raw: str) -> dict[str, str]:
+    """Parse the inside of "[LEAD: email=... | summary=...]" into its known fields."""
+    fields: dict[str, str] = {}
+    for part in str(raw or "").split("|"):
+        key, sep, value = part.partition("=")
+        if not sep:
+            continue
+        name = key.strip().lower()
+        text = " ".join(value.split())
+        if name in {"email", "summary"} and text:
+            fields.setdefault(name, text)
+    return fields
+
+
+def split_lead_tag(text: Any) -> tuple[str, dict[str, str]]:
+    """Strip every [LEAD: ...] tag from a model reply and return (clean_text, fields).
+
+    Tags are an internal signal only and must never reach the guest. A bare [LEAD] is removed
+    too; anything that is not a well-formed email= or summary= field is simply dropped.
+    """
+    fields: dict[str, str] = {}
+
+    def _take(match: re.Match) -> str:
+        for name, value in _parse_lead_fields(match.group(1)).items():
+            fields.setdefault(name, value)
+        return " "
+
+    cleaned = LEAD_TAG_RE.sub(_take, str(text or ""))
+    return cleaned, fields
+
+
+def _one_line_summary(text: Any, limit: int = MAX_LEAD_SUMMARY_CHARS) -> str:
+    """Collapse whitespace and cut a lead summary to one short line of at most `limit` chars."""
+    summary = " ".join(str(text or "").split())
+    if limit <= 4 or len(summary) <= limit:
+        return summary[: max(0, limit - 1)]
+    cut = summary[: limit - 3].rstrip()
+    if " " in cut:
+        cut = cut.rsplit(" ", 1)[0].rstrip()
+    return (cut or summary[: limit - 3].rstrip()) + "..."
+
+
+def _clean_email(text: Any) -> str:
+    match = EMAIL_RE.search(str(text or ""))
+    return match.group(1).strip().rstrip(".").lower() if match else ""
+
+
+def detect_guest_lead(
+    guest_text: Any, reply_text: Any = "", *, fields: dict[str, str] | None = None
+) -> tuple[str, str]:
+    """Detect a GLIMAY lead in one guest exchange without any tool access.
+
+    Returns (email, summary); ("", "") means no lead. A lead is either an email shared by the
+    guest (or captured by the model in a [LEAD: ...] tag or repeated in the reply) or a clear
+    business inquiry about customer support, BPO, outsourcing, pricing, hiring or agency
+    services. The summary is the tag summary when the model wrote one, otherwise the guest's
+    own message on one line.
+    """
+    tag = fields or {}
+    guest_message = " ".join(str(guest_text or "").split())
+    email = _clean_email(tag.get("email", "")) or _clean_email(guest_message) or _clean_email(reply_text)
+    tag_summary = " ".join(str(tag.get("summary") or "").split())
+    inquiry = bool(tag) or bool(BUSINESS_INQUIRY_RE.search(guest_message))
+    if not email and not inquiry:
+        return "", ""
+    summary = _one_line_summary(tag_summary or guest_message or reply_text)
+    return email, summary
+
+
 class InstagramWebhook:
     """Answers Instagram DMs in Owner mode (JARVIS brain) or Guest mode (sandboxed Groq LLM)."""
 
@@ -197,6 +313,8 @@ class InstagramWebhook:
         self._history: dict[str, list[dict[str, str]]] = {}
         self._guest_history: dict[str, list[dict[str, str]]] = {}
         self._guest_rate_log: dict[str, deque[float]] = {}
+        # (sender_id, email) pairs already alerted to the owner, in insertion order.
+        self._guest_leads: dict[tuple[str, str], bool] = {}
         self._sender_locks: dict[str, asyncio.Lock] = {}
 
     # ------------------------------------------------------------------ configuration views
@@ -213,9 +331,18 @@ class InstagramWebhook:
         return str(getattr(self._settings, "ig_app_secret", "") or "").strip()
 
     @property
-    def allowed_sender_ids(self) -> set[str]:
+    def allowed_sender_ids(self) -> tuple[str, ...]:
+        """Owner IDs from IG_ALLOWED_SENDER_ID in the configured order (no duplicates).
+
+        Membership still decides Owner vs Guest mode; the first ID is the owner that receives
+        guest lead alerts.
+        """
         raw = getattr(self._settings, "ig_allowed_sender_id", "") or os.getenv("IG_ALLOWED_SENDER_ID", "")
-        return set(_parse_csv(raw))
+        ordered: list[str] = []
+        for sender_id in _parse_csv(raw):
+            if sender_id not in ordered:
+                ordered.append(sender_id)
+        return tuple(ordered)
 
     @property
     def guest_api_key(self) -> str:
@@ -265,7 +392,19 @@ class InstagramWebhook:
         async with lock:
             if self._is_owner(message.sender_id):
                 return await self._answer_owner(message)
-            return await self._answer_guest(message)
+            if not self.guest_api_key:
+                # Guest mode is disabled: ignore the DM quietly, without seen/typing indicators.
+                logger.info("Ignoring guest DM from %s (IG_GUEST_API_KEY not set)", message.sender_id)
+                return False
+            # Guest DM: show "seen" then "typing" straight away. Both calls are best-effort
+            # (errors are swallowed at DEBUG), and typing_off is always sent in the finally
+            # block so the indicator never hangs, even if the LLM or Graph API fails.
+            await self._send_sender_action(message.sender_id, "mark_seen")
+            await self._send_sender_action(message.sender_id, "typing_on")
+            try:
+                return await self._answer_guest(message)
+            finally:
+                await self._send_sender_action(message.sender_id, "typing_off")
 
     async def _answer_owner(self, message: DirectMessage) -> bool:
         if self._brain is None:
@@ -306,14 +445,44 @@ class InstagramWebhook:
             )
 
         history = self._track(self._guest_history, message.sender_id)
-        reply = await self._call_guest_llm(history, message.text)
+        reply, lead_fields = await self._call_guest_with_placeholder(message.sender_id, history, message.text)
         text = outgoing_text(reply)
         if not text:
             return False
         if not await self.send_message(message.sender_id, text):
             return False
         self._remember(history, message.text, text)
+        # Smart lead capture runs after the guest has their answer; it is invisible to the guest
+        # and gives Guest mode no tools or extra abilities.
+        await self._capture_guest_lead(message, text, lead_fields)
         return True
+
+    async def _call_guest_with_placeholder(
+        self, sender_id: str, history: list[dict[str, str]], user_text: str
+    ) -> tuple[str, dict[str, str]]:
+        """Call the guest LLM; if Groq is slow, send one short placeholder DM while waiting.
+
+        A watcher waits up to TYPING_PLACEHOLDER_DELAY_SECONDS (~6 s). When Groq has not answered
+        by then the guest gets one short "still thinking" DM and typing_on is sent again (sending
+        a message clears the indicator); the real reply follows as soon as the model is ready.
+        _answer's finally block sends typing_off once everything is done.
+        """
+        task = asyncio.create_task(self._call_guest_llm_turn(history, user_text))
+        try:
+            done, _ = await asyncio.wait({task}, timeout=TYPING_PLACEHOLDER_DELAY_SECONDS)
+            if not done:
+                logger.info("Guest LLM for %s is taking over %.0f s; sending the placeholder DM", sender_id, TYPING_PLACEHOLDER_DELAY_SECONDS)
+                await self.send_message(sender_id, TYPING_PLACEHOLDER_TEXT)
+                await self._send_sender_action(sender_id, "typing_on")
+            return await task
+        finally:
+            if not task.done():
+                # The reply path was cancelled or failed: never leave the HTTP call running.
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+            elif not task.cancelled():
+                # Mark any exception as retrieved so asyncio does not warn about it.
+                task.exception()
 
     def _check_guest_rate_limit(self, sender_id: str) -> bool:
         now = time.monotonic()
@@ -325,7 +494,94 @@ class InstagramWebhook:
         bucket.append(now)
         return True
 
+    async def _capture_guest_lead(
+        self, message: DirectMessage, reply_text: str, fields: dict[str, str] | None = None
+    ) -> bool:
+        """Silently alert the owner about a guest lead, once per (sender_id, email).
+
+        Detection is regex/tag based on text that was already generated, so Guest mode gets no
+        tools and the guest sees nothing. The owner is the first ID in allowed_sender_ids and is
+        notified through the same Graph API send_message() used for replies. Returns True when
+        a new lead was recorded (whether or not the alert DM could be delivered).
+        """
+        email, summary = detect_guest_lead(message.text, reply_text, fields=fields)
+        if not email and not summary:
+            return False
+        key = (message.sender_id, email)
+        if key in self._guest_leads:
+            return False
+        # Bound the dedupe memory like the per-sender maps: the oldest lead is forgotten first.
+        while len(self._guest_leads) >= MAX_TRACKED_LEADS:
+            self._guest_leads.pop(next(iter(self._guest_leads)))
+        self._guest_leads[key] = True
+        logger.info("Guest lead captured from %s", message.sender_id)
+
+        owner_id = next(iter(self.allowed_sender_ids), "")
+        if not owner_id or owner_id == message.sender_id:
+            logger.info(
+                "Guest lead from %s not alerted (no owner ID configured in IG_ALLOWED_SENDER_ID)", message.sender_id
+            )
+            return True
+        alert = (
+            "New GLIMAY guest lead, sir.\n"
+            f"Guest: {message.sender_id}\n"
+            f"Email: {email or 'not shared yet'}\n"
+            f"Summary: {summary}"
+        )
+        await self.send_message(owner_id, alert)
+        return True
+
+    async def _send_sender_action(self, recipient_id: str, action: str) -> bool:
+        """Send an Instagram sender action ("mark_seen", "typing_on" or "typing_off"). Never raises.
+
+        The body is {"recipient": {"id": recipient_id}, "sender_action": action} posted to the
+        same Graph API /messages endpoint that send_message() uses (this account's token is
+        scoped to the v27.0 account-ID URL, not /me/messages). Any HTTP, Graph or network error
+        is swallowed and logged at DEBUG so a failed indicator can never crash or delay a reply.
+        Returns True only when the Graph API accepted the action.
+        """
+        action_name = str(action or "").strip().lower()
+        if action_name not in SENDER_ACTIONS:
+            logger.debug("Ignoring unknown Instagram sender action %r for %s", action, recipient_id)
+            return False
+        token = self.access_token
+        if not token or not recipient_id:
+            logger.debug("Skipping Instagram sender action %s (missing token or recipient)", action_name)
+            return False
+        headers = {
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        }
+        body = {"recipient": {"id": recipient_id}, "sender_action": action_name}
+        try:
+            if self._http is not None:
+                response = await self._http.post(SEND_MESSAGES_URL, headers=headers, json=body)
+            else:
+                timeout = httpx.Timeout(SEND_TIMEOUT_SECONDS, connect=10.0)
+                async with httpx.AsyncClient(timeout=timeout) as client:
+                    response = await client.post(SEND_MESSAGES_URL, headers=headers, json=body)
+        except Exception as exc:
+            logger.debug(
+                "Instagram sender action %s to %s failed (%s): %s", action_name, recipient_id, exc.__class__.__name__, exc
+            )
+            return False
+        status = int(getattr(response, "status_code", 0) or 0)
+        if not 200 <= status < 300:
+            logger.debug("Instagram sender action %s to %s was rejected (HTTP %s)", action_name, recipient_id, status)
+            return False
+        logger.debug("Instagram sender action %s sent to %s", action_name, recipient_id)
+        return True
+
     async def _call_guest_llm(self, history: list[dict[str, str]], user_text: str) -> str:
+        """Return only the cleaned reply text for one guest turn (the lead fields are dropped)."""
+        text, _ = await self._call_guest_llm_turn(history, user_text)
+        return text
+
+    async def _call_guest_llm_turn(
+        self, history: list[dict[str, str]], user_text: str
+    ) -> tuple[str, dict[str, str]]:
+        """Ask the guest models (gpt-oss first) and return (clean_text, lead_tag_fields)."""
         messages = [{"role": "system", "content": GUEST_SYSTEM_PROMPT}]
         messages.extend(dict(item) for item in history)
         messages.append({"role": "user", "content": user_text})
@@ -369,11 +625,14 @@ class InstagramWebhook:
                     data = response.json()
                     content = data["choices"][0]["message"]["content"]
                     if isinstance(content, str) and content.strip():
-                        # Plain text, no link clutter, under 800 characters.
-                        text = guest_reply_text(content)
+                        # Strip any [LEAD: ...] tag first (it is an internal signal and must never
+                        # reach the guest), then make the reply plain text, link-free and under
+                        # 800 characters.
+                        stripped, lead_fields = split_lead_tag(content)
+                        text = guest_reply_text(stripped)
                         if text:
                             logger.info("Guest DM answered using model %s", model)
-                            return text
+                            return text, lead_fields
                 except Exception as exc:
                     logger.warning("Guest LLM response parse error on %s: %s", model, exc)
                     continue
@@ -385,7 +644,7 @@ class InstagramWebhook:
                     pass
                 logger.warning("Guest LLM model %s returned HTTP %s: %s", model, status, detail)
 
-        return ""
+        return "", {}
 
     def _track(self, store: dict[str, list[dict[str, str]]], sender_id: str) -> list[dict[str, str]]:
         history = store.get(sender_id)

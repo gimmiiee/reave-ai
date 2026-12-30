@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import hmac
 import json
+import logging
 from datetime import datetime
 from types import SimpleNamespace
 
@@ -11,18 +12,24 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
+from app import instagram as instagram_module
 from app.brain import BrainError, JarvisBrain
 from app.instagram import (
     GROQ_CHAT_COMPLETIONS_URL,
+    GUEST_SYSTEM_PROMPT,
     MAX_GUEST_REPLY_CHARS,
     MAX_HISTORY_TURNS,
     MAX_TEXT_CHARS,
+    SENDER_ACTIONS,
     SEND_MESSAGES_URL,
+    TYPING_PLACEHOLDER_TEXT,
     DirectMessage,
     InstagramWebhook,
+    detect_guest_lead,
     guest_reply_text,
     outgoing_text,
     parse_direct_messages,
+    split_lead_tag,
     verify_signature,
 )
 from app.server import create_app
@@ -699,13 +706,49 @@ def groq_reply(content: str, status_code: int = 200) -> httpx.Response:
     )
 
 
-def guest_webhook(http, *, models: str = "", api_key: str = "gsk-guest-test") -> InstagramWebhook:
+def guest_webhook(http, *, models: str = "", api_key: str = "gsk-guest-test", allowed: str = "") -> InstagramWebhook:
     settings = SimpleNamespace(
         ig_access_token=IG_TOKEN,
         ig_guest_api_key=api_key,
         ig_guest_models=models,
+        ig_allowed_sender_id=allowed,
     )
     return InstagramWebhook(settings=settings, brain=None, http_client=http)
+
+
+def graph_ok(recipient: str = OTHER_SENDER) -> httpx.Response:
+    return httpx.Response(200, json={"recipient_id": recipient, "message_id": "mid.sent"})
+
+
+class SlowGroqHTTP(RecordingHTTP):
+    """RecordingHTTP whose Groq call takes `delay` seconds, to exercise the slow-reply watcher.
+
+    The canned response is popped when the call starts so concurrent placeholder DMs take the
+    next response in order while the Groq call is still sleeping.
+    """
+
+    def __init__(self, delay: float, *responses) -> None:
+        super().__init__(*responses)
+        self.delay = delay
+
+    async def post(self, url, headers=None, json=None):
+        self.calls.append({"url": url, "headers": dict(headers or {}), "json": json})
+        item = self.responses.pop(0) if self.responses else httpx.Response(200, json={})
+        if url == GROQ_CHAT_COMPLETIONS_URL:
+            await asyncio.sleep(self.delay)
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+
+def post_kind(call: dict) -> tuple:
+    """Classify a recorded POST as a sender action, a DM, or a Groq chat call."""
+    if call["url"] == GROQ_CHAT_COMPLETIONS_URL:
+        return ("groq", call["json"]["model"])
+    body = call["json"]
+    if "sender_action" in body:
+        return ("action", body["sender_action"])
+    return ("dm", body["message"]["text"])
 
 
 def test_guest_llm_enables_browser_search_with_citations_disabled_for_both_gpt_oss_models(monkeypatch):
@@ -800,3 +843,317 @@ def test_guest_dm_with_live_search_reply_is_cleaned_and_capped_before_sending():
     # The next DM in this guest conversation sees the clean, capped reply, not raw link clutter.
     history = webhook._guest_history[OTHER_SENDER]
     assert history[-1] == {"role": "assistant", "content": sent_text}
+
+
+# --------------------------------------------------------------------------- guest mode: GLIMAY lead capture
+def test_guest_prompt_describes_glimay_services_and_natural_lead_questions():
+    prompt = GUEST_SYSTEM_PROMPT.lower()
+    assert "glimay co." in prompt
+    for topic in ("customer support", "bpo", "outsourcing", "pricing", "hiring", "agency services"):
+        assert topic in prompt
+    # Asks naturally for the three follow-up details when a business inquiry comes in.
+    assert "name" in prompt and "business or website" in prompt and "email" in prompt
+    assert "follow up" in prompt
+    # Live browser search guidance and the no-personal-access rule are kept from before.
+    assert "live internet search" in prompt and "no access to any private devices" in prompt
+    # The [LEAD: ...] tag is internal and the prompt says so; Guest mode still gets no function tools.
+    assert "[lead: email=" in prompt and "never mention it to the guest" in prompt
+
+
+def test_split_lead_tag_strips_internal_tags_from_the_guest_reply():
+    text, fields = split_lead_tag(
+        "Happy to help, sir. What is your email? [LEAD: email=zara@example.com | summary=Wants support agents]"
+    )
+    assert "LEAD" not in text.upper()
+    assert text.strip() == "Happy to help, sir. What is your email?"
+    assert fields == {"email": "zara@example.com", "summary": "Wants support agents"}
+    # A bare or malformed tag is removed too and never reaches the guest; no junk fields are kept.
+    stripped, junk = split_lead_tag("Hello, sir. [LEAD] [lead: nonsense]")
+    assert "LEAD" not in stripped.upper() and junk == {}
+    # Replies without a tag are untouched.
+    assert split_lead_tag("Just a normal reply, sir.") == ("Just a normal reply, sir.", {})
+
+
+def test_lead_detection_finds_emails_and_business_inquiries_without_tools():
+    # An email shared by the guest, even without any tag.
+    assert detect_guest_lead("You can reach me at Ali.Khan@Example.com.", "") == (
+        "ali.khan@example.com", "You can reach me at Ali.Khan@Example.com.",
+    )
+    # A clear business inquiry without an email yet.
+    email, summary = detect_guest_lead("Do you do BPO and customer support for startups?", "GLIMAY Co. ...")
+    assert email == "" and "BPO" in summary and "customer support" in summary
+    for question in ("pricing for my store?", "are you hiring writers?", "I need an agency for my business"):
+        assert detect_guest_lead(question, "Sure, sir.")[1] == question
+    # Ordinary chat is not a lead.
+    for chat in ("what is the weather in Lahore?", "haha nice meme", "latest news?", "who won the match?"):
+        assert detect_guest_lead(chat, "Nothing major, sir.") == ("", "")
+    # The model's tag wins for email and summary; the email is normalised to lower case.
+    fields = {"email": "Lead@Example.com", "summary": "Wants 5 support agents for the online store."}
+    assert detect_guest_lead("pricing for my store?", "Sure, sir.", fields=fields) == (
+        "lead@example.com", "Wants 5 support agents for the online store.",
+    )
+    # A tag with only a summary still counts as an inquiry; long summaries become one short line.
+    email, summary = detect_guest_lead("hello", "Hi, sir.", fields={"summary": "need help " * 60})
+    assert email == "" and len(summary) <= 160 and summary.endswith("...") and "\n" not in summary
+
+
+def test_guest_lead_alerts_the_first_owner_once_per_sender_and_email(monkeypatch, caplog):
+    monkeypatch.delenv("IG_ALLOWED_SENDER_ID", raising=False)
+    monkeypatch.delenv("IG_GUEST_MODELS", raising=False)
+    second_owner = "17841400000000002"
+    tag_reply = (
+        "GLIMAY Co. runs customer support and BPO for growing businesses, sir. "
+        "Could I get your name, business and email so the team can follow up? "
+        "[LEAD: email=Zara@Example.com | summary=Needs 5 support agents for her online store]"
+    )
+    http = RecordingHTTP(
+        # Turn 1: inquiry + email, tagged by the model -> guest reply, then one alert to the first owner.
+        groq_reply(tag_reply), graph_ok(), graph_ok(),
+        # Turn 2: the same guest shares the same email again -> guest reply, no second alert.
+        groq_reply("Thanks, sir. The team will reach out to zara@example.com shortly."), graph_ok(),
+        # Turn 3: a different email -> a new lead and a new alert.
+        groq_reply("Noted, sir. The team will follow up at zara.sales@example.com."), graph_ok(), graph_ok(),
+    )
+    webhook = guest_webhook(http, allowed=f"{SENDER}, {second_owner}")
+
+    with caplog.at_level(logging.INFO, logger="jarvis.instagram"):
+        first = asyncio.run(webhook._answer_guest(DirectMessage(
+            sender_id=OTHER_SENDER,
+            text="Hi, do you offer customer support for my business? I'm Zara, zara@example.com",
+        )))
+        second = asyncio.run(webhook._answer_guest(DirectMessage(
+            sender_id=OTHER_SENDER,
+            text="Any update on pricing? My email is zara@example.com again.",
+        )))
+        third = asyncio.run(webhook._answer_guest(DirectMessage(
+            sender_id=OTHER_SENDER,
+            text="Actually reach me at zara.sales@example.com about the BPO quote.",
+        )))
+    assert first is True and second is True and third is True
+
+    kinds = [post_kind(call) for call in http.calls]
+    assert [kind for kind, _ in kinds] == ["groq", "dm", "dm", "groq", "dm", "groq", "dm", "dm"]
+    # The internal tag never reaches the guest; the DM only contains the clean reply.
+    guest_dm = http.calls[1]["json"]
+    assert guest_dm["recipient"] == {"id": OTHER_SENDER}
+    assert "LEAD" not in guest_dm["message"]["text"].upper()
+    assert guest_dm["message"]["text"].startswith("GLIMAY Co. runs customer support and BPO")
+    assert "zara@example.com" not in json.dumps(guest_dm)
+    assert post_kind(http.calls[4]) == ("dm", "Thanks, sir. The team will reach out to zara@example.com shortly.")
+    assert post_kind(http.calls[6]) == ("dm", "Noted, sir. The team will follow up at zara.sales@example.com.")
+
+    # Alerts go to the FIRST configured owner ID (never the guest, never the second owner).
+    first_alert, second_alert = http.calls[2]["json"], http.calls[7]["json"]
+    assert first_alert["recipient"] == {"id": SENDER}
+    alert_text = first_alert["message"]["text"]
+    assert OTHER_SENDER in alert_text
+    assert "Email: zara@example.com" in alert_text
+    assert "Summary: Needs 5 support agents for her online store" in alert_text
+    assert "GLIMAY" in alert_text
+    assert second_alert["recipient"] == {"id": SENDER}
+    assert "Email: zara.sales@example.com" in second_alert["message"]["text"]
+    assert OTHER_SENDER in second_alert["message"]["text"]
+
+    lead_logs = [record.getMessage() for record in caplog.records if "Guest lead captured" in record.getMessage()]
+    assert lead_logs == [
+        f"Guest lead captured from {OTHER_SENDER}",
+        f"Guest lead captured from {OTHER_SENDER}",
+    ]
+    assert sorted(webhook._guest_leads) == [
+        (OTHER_SENDER, "zara.sales@example.com"),
+        (OTHER_SENDER, "zara@example.com"),
+    ]
+
+
+def test_guest_lead_alert_is_skipped_without_an_owner_but_still_logged(monkeypatch, caplog):
+    monkeypatch.delenv("IG_ALLOWED_SENDER_ID", raising=False)
+    http = RecordingHTTP(groq_reply("Sure, sir. What is the best email for the team?", ), graph_ok())
+    webhook = guest_webhook(http, models="openai/gpt-oss-20b")
+    assert webhook.allowed_sender_ids == ()
+    with caplog.at_level(logging.INFO, logger="jarvis.instagram"):
+        sent = asyncio.run(webhook._answer_guest(DirectMessage(
+            sender_id=OTHER_SENDER, text="I need customer support for my business, here is my email zara@example.com",
+        )))
+    assert sent is True
+    # Only the guest reply was sent; there is no owner to alert, and the lead is still recorded.
+    assert [post_kind(call) for call in http.calls] == [
+        ("groq", "openai/gpt-oss-20b"), ("dm", "Sure, sir. What is the best email for the team?"),
+    ]
+    assert (OTHER_SENDER, "zara@example.com") in webhook._guest_leads
+    assert any("Guest lead captured from " + OTHER_SENDER in record.getMessage() for record in caplog.records)
+
+
+def test_guest_business_inquiry_without_email_still_alerts_the_owner(monkeypatch):
+    monkeypatch.delenv("IG_ALLOWED_SENDER_ID", raising=False)
+    http = RecordingHTTP(
+        groq_reply("GLIMAY Co. handles customer support and outsourcing, sir. What is your name, business and email?"),
+        graph_ok(), graph_ok(),
+    )
+    webhook = guest_webhook(http, models="openai/gpt-oss-20b", allowed=SENDER)
+    sent = asyncio.run(webhook._answer_guest(DirectMessage(
+        sender_id=OTHER_SENDER, text="Do you outsource customer support for online stores?",
+    )))
+    assert sent is True
+    kinds = [post_kind(call) for call in http.calls]
+    assert [kind for kind, _ in kinds] == ["groq", "dm", "dm"]
+    alert = http.calls[2]["json"]
+    assert alert["recipient"] == {"id": SENDER}
+    assert "Email: not shared yet" in alert["message"]["text"]
+    assert "Do you outsource customer support for online stores?" in alert["message"]["text"]
+    # Dedupe is per (sender_id, email): the same guest asking again without an email does not re-alert.
+    http.responses.extend([groq_reply("The team can help, sir. May I have your email?"), graph_ok()])
+    asyncio.run(webhook._answer_guest(DirectMessage(sender_id=OTHER_SENDER, text="pricing please?")))
+    assert [post_kind(call) for call in http.calls[3:]] == [
+        ("groq", "openai/gpt-oss-20b"), ("dm", "The team can help, sir. May I have your email?"),
+    ]
+
+
+# --------------------------------------------------------------------------- guest mode: seen / typing polish
+def test_send_sender_action_posts_the_action_and_swallows_errors(monkeypatch, caplog):
+    http = RecordingHTTP(graph_ok())
+    webhook = guest_webhook(http)
+    assert set(SENDER_ACTIONS) == {"mark_seen", "typing_on", "typing_off"}
+
+    assert asyncio.run(webhook._send_sender_action(OTHER_SENDER, "mark_seen")) is True
+    call = http.calls[0]
+    assert call["url"] == SEND_MESSAGES_URL
+    assert call["headers"]["Authorization"] == f"Bearer {IG_TOKEN}"
+    assert call["json"] == {"recipient": {"id": OTHER_SENDER}, "sender_action": "mark_seen"}
+
+    # Only the three documented actions are sent; anything else never touches the network.
+    assert asyncio.run(webhook._send_sender_action(OTHER_SENDER, "typing_forever")) is False
+    assert asyncio.run(webhook._send_sender_action(OTHER_SENDER, "")) is False
+    assert len(http.calls) == 1
+
+    # A Graph rejection is swallowed (False, no exception) and only logged at DEBUG.
+    with caplog.at_level(logging.DEBUG, logger="jarvis.instagram"):
+        rejected = RecordingHTTP(httpx.Response(400, json={"error": {"message": "unsupported"}}))
+        assert asyncio.run(guest_webhook(rejected)._send_sender_action(OTHER_SENDER, "typing_on")) is False
+        # A network error is swallowed the same way and never crashes the reply.
+        broken = RecordingHTTP(httpx.ConnectError("offline"))
+        assert asyncio.run(guest_webhook(broken)._send_sender_action(OTHER_SENDER, "typing_off")) is False
+    debug_lines = [record for record in caplog.records if record.name == "jarvis.instagram"]
+    assert debug_lines and all(record.levelno == logging.DEBUG for record in debug_lines)
+    assert any("rejected" in record.getMessage() for record in debug_lines)
+    assert any("failed" in record.getMessage() for record in debug_lines)
+    # Never a warning or error for an indicator failure, and no token in the log text.
+    assert not any(record.levelno >= logging.WARNING for record in debug_lines)
+    assert all(IG_TOKEN not in record.getMessage() for record in debug_lines)
+
+    # Without a token or recipient nothing is posted.
+    unconfigured = InstagramWebhook(settings=make_settings(), http_client=RecordingHTTP(graph_ok()))
+    assert asyncio.run(unconfigured._send_sender_action(OTHER_SENDER, "mark_seen")) is False
+
+
+def test_guest_answer_sends_seen_then_typing_and_ends_with_typing_off(monkeypatch):
+    monkeypatch.delenv("IG_ALLOWED_SENDER_ID", raising=False)
+    http = RecordingHTTP(graph_ok(), graph_ok(), groq_reply("Hello there, sir."), graph_ok(), graph_ok())
+    webhook = guest_webhook(http, models="openai/gpt-oss-20b")
+    assert asyncio.run(webhook._answer(DirectMessage(sender_id=OTHER_SENDER, text="hello there"))) is True
+    assert [post_kind(call) for call in http.calls] == [
+        ("action", "mark_seen"),
+        ("action", "typing_on"),
+        ("groq", "openai/gpt-oss-20b"),
+        ("dm", "Hello there, sir."),
+        ("action", "typing_off"),
+    ]
+    # Every sender action goes to the guest, not the owner.
+    for call in http.calls:
+        if "sender_action" in call["json"]:
+            assert call["url"] == SEND_MESSAGES_URL
+            assert call["json"]["recipient"] == {"id": OTHER_SENDER}
+
+
+def test_guest_answer_always_sends_typing_off_even_when_groq_fails(monkeypatch):
+    monkeypatch.delenv("IG_ALLOWED_SENDER_ID", raising=False)
+    monkeypatch.delenv("IG_GUEST_MODELS", raising=False)
+    boom = httpx.Response(500, json={"error": {"message": "boom"}})
+    http = RecordingHTTP(
+        httpx.Response(200, json={"success": True}),
+        httpx.Response(200, json={"success": True}),
+        boom, boom, graph_ok(),
+    )
+    webhook = guest_webhook(http)
+    assert asyncio.run(webhook._answer(DirectMessage(sender_id=OTHER_SENDER, text="hello there"))) is False
+    assert [post_kind(call) for call in http.calls] == [
+        ("action", "mark_seen"),
+        ("action", "typing_on"),
+        ("groq", "openai/gpt-oss-120b"),
+        ("groq", "openai/gpt-oss-20b"),
+        ("action", "typing_off"),
+    ]
+    assert http.calls[-1]["json"] == {"recipient": {"id": OTHER_SENDER}, "sender_action": "typing_off"}
+
+
+def test_slow_guest_llm_sends_one_placeholder_dm_and_keeps_typing_on(monkeypatch):
+    monkeypatch.setattr(instagram_module, "TYPING_PLACEHOLDER_DELAY_SECONDS", 0.02)
+    monkeypatch.delenv("IG_ALLOWED_SENDER_ID", raising=False)
+    http = SlowGroqHTTP(
+        0.12,
+        graph_ok(), graph_ok(),
+        groq_reply("Sorry for the wait, sir: the answer is forty-two."),
+        graph_ok(), graph_ok(), graph_ok(), graph_ok(),
+    )
+    webhook = guest_webhook(http, models="openai/gpt-oss-20b")
+    assert asyncio.run(webhook._answer(DirectMessage(sender_id=OTHER_SENDER, text="how many?"))) is True
+    assert [post_kind(call) for call in http.calls] == [
+        ("action", "mark_seen"),
+        ("action", "typing_on"),
+        ("groq", "openai/gpt-oss-20b"),
+        ("dm", TYPING_PLACEHOLDER_TEXT),
+        ("action", "typing_on"),
+        ("dm", "Sorry for the wait, sir: the answer is forty-two."),
+        ("action", "typing_off"),
+    ]
+    # Exactly one placeholder, addressed to the guest, and the real reply is still delivered after it.
+    placeholders = [call for call in http.calls if call["json"].get("message", {}).get("text") == TYPING_PLACEHOLDER_TEXT]
+    assert len(placeholders) == 1 and placeholders[0]["json"]["recipient"] == {"id": OTHER_SENDER}
+    assert all(
+        call["headers"]["Authorization"] == f"Bearer {IG_TOKEN}"
+        for call in http.calls if call["url"] == SEND_MESSAGES_URL
+    )
+    # The guest's history only records the real exchange, not the placeholder.
+    assert webhook._guest_history[OTHER_SENDER] == [
+        {"role": "user", "content": "how many?"},
+        {"role": "assistant", "content": "Sorry for the wait, sir: the answer is forty-two."},
+    ]
+
+
+def test_fast_guest_llm_sends_no_placeholder(monkeypatch):
+    monkeypatch.delenv("IG_ALLOWED_SENDER_ID", raising=False)
+    http = RecordingHTTP(graph_ok(), graph_ok(), groq_reply("Right away, sir."), graph_ok(), graph_ok())
+    webhook = guest_webhook(http, models="openai/gpt-oss-20b")
+    assert asyncio.run(webhook._answer(DirectMessage(sender_id=OTHER_SENDER, text="ping"))) is True
+    assert all(TYPING_PLACEHOLDER_TEXT not in json.dumps(call["json"]) for call in http.calls)
+    assert [post_kind(call) for call in http.calls] == [
+        ("action", "mark_seen"),
+        ("action", "typing_on"),
+        ("groq", "openai/gpt-oss-20b"),
+        ("dm", "Right away, sir."),
+        ("action", "typing_off"),
+    ]
+
+
+def test_owner_answer_is_untouched_by_guest_indicators_and_lead_capture(monkeypatch, caplog):
+    monkeypatch.delenv("IG_ALLOWED_SENDER_ID", raising=False)
+    http = RecordingHTTP(graph_ok(SENDER))
+    settings = SimpleNamespace(
+        ig_access_token=IG_TOKEN,
+        ig_guest_api_key="gsk-guest-test",
+        ig_guest_models="openai/gpt-oss-20b",
+        ig_allowed_sender_id=SENDER,
+    )
+    brain = FakeBrain(["The team can help, sir. May I take your email?"])
+    webhook = InstagramWebhook(settings=settings, brain=brain, http_client=http)
+    assert webhook.allowed_sender_ids == (SENDER,)
+    with caplog.at_level(logging.INFO, logger="jarvis.instagram"):
+        sent = asyncio.run(webhook._answer(DirectMessage(
+            sender_id=SENDER, text="I need customer support for my business, my email is lead@example.com",
+        )))
+    assert sent is True
+    # Owner mode: one brain call and one reply DM - no seen/typing actions, no guest LLM, no lead alert.
+    assert len(brain.calls) == 1
+    assert [post_kind(call) for call in http.calls] == [("dm", "The team can help, sir. May I take your email?")]
+    assert http.calls[0]["json"]["recipient"] == {"id": SENDER}
+    assert webhook._guest_leads == {}
+    assert not any("Guest lead captured" in record.getMessage() for record in caplog.records)
