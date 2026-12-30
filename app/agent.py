@@ -9,8 +9,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import time
 from collections import deque
+from datetime import datetime, timedelta, timezone, tzinfo
 from typing import Any, Awaitable, Callable
 
 from .audio import FRAME_BYTES, AudioBridge
@@ -31,6 +33,80 @@ STATE_LISTENING = "listening"
 STATE_THINKING = "thinking"
 STATE_SPEAKING = "speaking"
 STATE_ENDED = "ended"
+
+DEFAULT_LOCAL_TIMEZONE = "Asia/Karachi"
+# Asia/Karachi is a fixed UTC+5 with no daylight saving, so it works even without tzdata.
+_PKT = timezone(timedelta(hours=5), "PKT")
+_FIXED_TIMEZONES: dict[str, tzinfo] = {
+    "asia/karachi": _PKT,
+    "pkt": _PKT,
+    "utc": timezone.utc,
+    "etc/utc": timezone.utc,
+    "gmt": timezone.utc,
+}
+_OFFSET_RE = re.compile(r"(?:UTC|GMT)?\s*([+-])\s*(\d{1,2})(?::?(\d{2}))?", re.I)
+
+# Caller utterances that are just a goodbye/hang-up, optionally wrapped in politeness words.
+_GOODBYE_RE = re.compile(
+    r"\b(?:good\s*bye|bye(?:\s+bye)?|see\s+(?:you|ya)(?:\s+(?:later|soon|then))?"
+    r"|talk\s+to\s+you(?:\s+(?:later|soon))?|hang\s+up(?:\s+now)?)\b",
+    re.I,
+)
+_GOODBYE_FILLERS = {
+    "ok", "okay", "alright", "right", "well", "so", "and", "yes", "yeah", "thanks", "thank",
+    "you", "jarvis", "please", "now", "then", "later", "a", "good", "day", "night",
+}
+
+
+def resolve_local_timezone(name: str | None = None) -> tzinfo:
+    """Resolve LOCAL_TIMEZONE to a tzinfo. Asia/Karachi (fixed UTC+5) never needs tzdata."""
+    key = str(name or "").strip() or DEFAULT_LOCAL_TIMEZONE
+    fixed = _FIXED_TIMEZONES.get(key.lower())
+    if fixed is not None:
+        return fixed
+    offset = _OFFSET_RE.fullmatch(key)
+    if offset is not None:
+        sign = 1 if offset.group(1) == "+" else -1
+        hours = int(offset.group(2))
+        minutes = int(offset.group(3) or 0)
+        if hours <= 23 and minutes <= 59:
+            return timezone(sign * timedelta(hours=hours, minutes=minutes))
+    try:
+        from zoneinfo import ZoneInfo
+
+        return ZoneInfo(key)
+    except Exception:
+        logger.warning("Unknown LOCAL_TIMEZONE %r; using Asia/Karachi (UTC+5)", key)
+        return _PKT
+
+
+def farewell_reply(now: datetime | None = None, tz_name: str | None = None) -> str:
+    """Time-aware goodbye line in the caller's local timezone (default Asia/Karachi, UTC+5)."""
+    moment = now if now is not None else datetime.now(timezone.utc)
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    hour = moment.astimezone(resolve_local_timezone(tz_name)).hour
+    if 5 <= hour < 12:
+        return "Goodbye, sir. Have a good morning."
+    if 12 <= hour < 17:
+        return "Goodbye, sir. Have a good afternoon."
+    if 17 <= hour < 21:
+        return "Goodbye, sir. Good evening."
+    return "Goodbye, sir. Good night."
+
+
+def is_goodbye(text: Any) -> bool:
+    """True when the whole utterance is a goodbye/hang-up phrase, e.g. "bye" or "okay, see you"."""
+    raw = " ".join(str(text or "").lower().split())
+    if not raw:
+        return False
+    match = _GOODBYE_RE.search(raw)
+    if match is None:
+        return False
+    rest = raw[: match.start()] + " " + raw[match.end():]
+    rest = re.sub(r"[^a-z\s']+", " ", rest)
+    words = [word for word in rest.split() if word]
+    return all(word in _GOODBYE_FILLERS for word in words)
 
 
 def outbound_reminder_context(reminder_message: str, opener_text: str) -> str:
@@ -112,6 +188,7 @@ class CallSession:
         on_hangup: Callable[[], Awaitable[None] | None] | None = None,
         frame_interval: float = 0.02,
         clock: Callable[[], float] | None = None,
+        now: Callable[[], datetime] | None = None,
     ) -> None:
         self._settings = settings
         self._brain = brain
@@ -127,6 +204,8 @@ class CallSession:
         self._on_hangup = on_hangup
         self._frame_interval = frame_interval
         self._clock = clock or time.monotonic
+        # Wall clock used for time-aware farewells (tests inject a fixed time here).
+        self._now = now or (lambda: datetime.now(timezone.utc))
 
         self.detector = UtteranceDetector(
             silence_ms=settings.vad_silence_ms,
@@ -339,11 +418,18 @@ class CallSession:
                 return
             self.last_user_text = text
             logger.info("Caller said: %s", text[:200])
-            # Memories gathered at call start ride along in the system prompt; the brain runs
-            # any tool calls (up to three rounds) and returns the final spoken line.
-            reply = await self._brain.reply(
-                [dict(item) for item in self.history], text, memory_context=self._memory_context
-            )
+            if is_goodbye(text):
+                # Deterministic time-aware farewell: no Groq request is spent just to say goodbye.
+                logger.info("Caller said goodbye; answering with the time-aware farewell")
+                reply = farewell_reply(
+                    self._now(), getattr(self._settings, "local_timezone", DEFAULT_LOCAL_TIMEZONE)
+                )
+            else:
+                # Memories gathered at call start ride along in the system prompt; the brain runs
+                # any tool calls (up to three rounds) and returns the final spoken line.
+                reply = await self._brain.reply(
+                    [dict(item) for item in self.history], text, memory_context=self._memory_context
+                )
             # Last line of defence before TTS: strip markdown, URLs and raw JSON from whatever
             # comes back, so only plain speakable prose is ever voiced.
             reply = clean_reply(str(reply or "")) or FALLBACK_REPLY

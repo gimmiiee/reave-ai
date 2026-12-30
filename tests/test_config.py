@@ -192,6 +192,26 @@ def test_pc_bridge_token_is_preferred_with_legacy_key_fallback():
         assert "pc_bridge=not configured" in unset.describe()
 
 
+def test_local_timezone_and_email_state_path_defaults_and_overrides():
+    from pathlib import Path
+
+    default = make_settings()
+    assert default.local_timezone == "Asia/Karachi"
+    assert default.email_state_path == Path("./data/email_watcher_state.json")
+    assert "local_timezone=Asia/Karachi" in default.describe()
+
+    custom = make_settings(LOCAL_TIMEZONE="UTC", DATA_DIR="/app/data")
+    assert custom.local_timezone == "UTC"
+    assert custom.email_state_path == Path("/app/data/email_watcher_state.json")
+
+    explicit = make_settings(DATA_DIR="/app/data", EMAIL_STATE_PATH="/state/mail.json")
+    assert explicit.email_state_path == Path("/state/mail.json")
+
+    blank = make_settings(LOCAL_TIMEZONE="", EMAIL_STATE_PATH="")
+    assert blank.local_timezone == "Asia/Karachi"
+    assert blank.email_state_path == Path("./data/email_watcher_state.json")
+
+
 def test_describe_and_repr_do_not_leak_secrets():
     settings = make_settings(
         PC_BRIDGE_URL="https://laptop.example/action", PC_BRIDGE_TOKEN="bridge-token-123", PC_BRIDGE_KEY="bridge-key-456",

@@ -24,6 +24,9 @@ DEFAULT_TARGET_SIP_URI = "sip:ghilman@sip.linphone.org"
 # Chat models tried in order when the primary GROQ_CHAT_MODEL is rate-limited (HTTP 429).
 DEFAULT_GROQ_FALLBACK_MODELS = "openai/gpt-oss-120b,qwen/qwen3.8-27b"
 
+# Caller's local timezone for time-aware farewells (Asia/Karachi is a fixed UTC+5).
+DEFAULT_LOCAL_TIMEZONE = "Asia/Karachi"
+
 
 class ConfigError(RuntimeError):
     """Raised when required environment variables are missing or invalid."""
@@ -135,9 +138,13 @@ class Settings:
     vad_noise_margin_db: float = 7.0
     max_call_minutes: float = 30.0
     max_history_messages: int = 12
+    # IANA zone name (or UTC+5 style offset) used for time-aware goodbye replies.
+    local_timezone: str = DEFAULT_LOCAL_TIMEZONE
 
     # --- Misc ---
     data_dir: Path = Path("./data")
+    # Small JSON file where the email watcher keeps seen Message-IDs across restarts.
+    email_state_path: Path = Path("./data/email_watcher_state.json")
     ffmpeg_bin: str = "ffmpeg"
 
     # ------------------------------------------------------------------ derived
@@ -172,7 +179,8 @@ class Settings:
             f"fallback_models={','.join(self.groq_fallback_models) or 'none'} stt_model={self.groq_stt_model} "
             f"fish_model={self.fish_model} fish_format={self.fish_format} pc_bridge={bridge} "
             f"http={self.http_host}:{self.http_port} vad_silence_ms={self.vad_silence_ms} "
-            f"ack={'on' if self.ack_enabled else 'off'} barge_in={'on' if self.barge_in else 'off'}"
+            f"ack={'on' if self.ack_enabled else 'off'} barge_in={'on' if self.barge_in else 'off'} "
+            f"local_timezone={self.local_timezone} email_state={self.email_state_path}"
         )
 
     # ------------------------------------------------------------------ loading
@@ -200,6 +208,13 @@ class Settings:
         # from competing with live SIP calls for the same rate limit and fall back to the main ones.
         groq_email_api_key = _env(env, "GROQ_EMAIL_API_KEY") or groq_api_key
         groq_email_model = _env(env, "GROQ_EMAIL_MODEL") or groq_chat_model
+        data_dir = Path(_env(env, "DATA_DIR", "./data") or "./data")
+        # The watcher state defaults next to memory.db; EMAIL_STATE_PATH overrides the exact file.
+        email_state_path = (
+            Path(_env(env, "EMAIL_STATE_PATH"))
+            if _env(env, "EMAIL_STATE_PATH")
+            else data_dir / "email_watcher_state.json"
+        )
 
         settings = cls(
             sip_domain=domain,
@@ -245,7 +260,9 @@ class Settings:
             vad_noise_margin_db=_number(env, "VAD_NOISE_MARGIN_DB", 7.0, float, 2.0, 30.0),
             max_call_minutes=_number(env, "MAX_CALL_MINUTES", 30.0, float, 1.0, 480.0),
             max_history_messages=_number(env, "MAX_HISTORY_MESSAGES", 12, int, 2, 100),
-            data_dir=Path(_env(env, "DATA_DIR", "./data") or "./data"),
+            local_timezone=_env(env, "LOCAL_TIMEZONE", DEFAULT_LOCAL_TIMEZONE) or DEFAULT_LOCAL_TIMEZONE,
+            data_dir=data_dir,
+            email_state_path=email_state_path,
             ffmpeg_bin=_env(env, "FFMPEG_BIN", "ffmpeg") or "ffmpeg",
         )
 

@@ -151,7 +151,7 @@ TOOLS - USE THEM WHENEVER THEY APPLY
 
 GENERAL BEHAVIOUR
 - Answer general questions directly and accurately. For anything time-sensitive that you are unsure about, say what you do not know rather than inventing specifics.
-- The caller may hang up at any time; there is no need to say goodbye until they do."""
+- The caller may hang up at any time; there is no need to say goodbye until they do. When the caller says goodbye, say a brief time-aware farewell for Pakistan (Asia/Karachi): "Goodbye, sir. Have a good morning." from 5 AM to noon, "Goodbye, sir. Have a good afternoon." from noon to 5 PM, "Goodbye, sir. Good evening." from 5 PM to 9 PM, and "Goodbye, sir. Good night." from 9 PM to 5 AM."""
 
 TOOL_SCHEMAS = [
     {

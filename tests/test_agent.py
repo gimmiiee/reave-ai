@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -12,9 +13,12 @@ from app.agent import (
     STATE_THINKING,
     TURN_ERROR_TEXT,
     CallSession,
+    farewell_reply,
+    is_goodbye,
     outbound_call_context,
     outbound_email_context,
     outbound_reminder_context,
+    resolve_local_timezone,
 )
 from app.audio import FRAME_BYTES, AudioBridge
 from app.brain import FALLBACK_REPLY, BrainError
@@ -124,7 +128,7 @@ class Harness:
 
     def __init__(
         self, settings, brain, tts, phrases=None, *, direction="inbound", initial_message="",
-        reminder_message="", email_context=None, clock=None,
+        reminder_message="", email_context=None, clock=None, wall_clock=None,
     ) -> None:
         self.brain = brain
         self.tts = tts
@@ -144,6 +148,7 @@ class Harness:
             on_hangup=self._on_hangup,
             frame_interval=self.FRAME_INTERVAL,
             clock=clock,
+            now=wall_clock,
         )
         self.task: asyncio.Task | None = None
         self._speaker: asyncio.Task | None = None
@@ -970,3 +975,134 @@ async def test_raw_json_reply_is_never_spoken():
     await h.stop()
     assert tts.calls == [GREETING_TEXT, FALLBACK_REPLY]
     assert all("{" not in line and "}" not in line for line in tts.calls)
+
+
+# --------------------------------------------------------------------------- time-aware goodbyes
+PKT = timezone(timedelta(hours=5))
+
+
+def pkt(hour: int, minute: int = 0) -> datetime:
+    return datetime(2026, 12, 29, hour, minute, tzinfo=PKT)
+
+
+def test_farewell_reply_is_time_aware_in_asia_karachi():
+    cases = [
+        (pkt(5, 0), "Goodbye, sir. Have a good morning."),
+        (pkt(8, 30), "Goodbye, sir. Have a good morning."),
+        (pkt(11, 59), "Goodbye, sir. Have a good morning."),
+        (pkt(12, 0), "Goodbye, sir. Have a good afternoon."),
+        (pkt(16, 59), "Goodbye, sir. Have a good afternoon."),
+        (pkt(17, 0), "Goodbye, sir. Good evening."),
+        (pkt(20, 59), "Goodbye, sir. Good evening."),
+        (pkt(21, 0), "Goodbye, sir. Good night."),
+        (pkt(23, 59), "Goodbye, sir. Good night."),
+        (pkt(0, 0), "Goodbye, sir. Good night."),
+        (pkt(4, 59), "Goodbye, sir. Good night."),
+    ]
+    for moment, expected in cases:
+        # Explicit Asia/Karachi.
+        assert farewell_reply(moment, "Asia/Karachi") == expected
+        # Default timezone is Asia/Karachi.
+        assert farewell_reply(moment) == expected
+        # The same instant expressed in UTC gives the same local answer.
+        assert farewell_reply(moment.astimezone(timezone.utc), "Asia/Karachi") == expected
+
+
+def test_farewell_reply_ignores_the_container_timezone_and_honours_local_timezone():
+    # 14:00 UTC is 19:00 in Karachi (evening) but 14:00 in UTC (afternoon).
+    instant = datetime(2026, 12, 29, 14, 0, tzinfo=timezone.utc)
+    assert farewell_reply(instant) == "Goodbye, sir. Good evening."
+    assert farewell_reply(instant, "UTC") == "Goodbye, sir. Have a good afternoon."
+    assert farewell_reply(instant, "UTC+5") == "Goodbye, sir. Good evening."
+    # A naive datetime is treated as UTC.
+    assert farewell_reply(datetime(2026, 12, 29, 14, 0), "UTC+5") == "Goodbye, sir. Good evening."
+    # Unknown zones fall back to Asia/Karachi (UTC+5) instead of crashing.
+    assert farewell_reply(instant, "Not/A_Zone") == "Goodbye, sir. Good evening."
+    assert resolve_local_timezone("Asia/Karachi").utcoffset(instant) == timedelta(hours=5)
+    assert resolve_local_timezone("UTC+2").utcoffset(instant) == timedelta(hours=2)
+    assert resolve_local_timezone("UTC-3:30").utcoffset(instant) == timedelta(hours=-3, minutes=-30)
+
+
+def test_is_goodbye_matches_farewell_utterances_only():
+    for text in (
+        "bye",
+        "Bye.",
+        "goodbye",
+        "Good bye!",
+        "goodbye jarvis",
+        "okay, bye",
+        "see you",
+        "See you later, JARVIS.",
+        "hang up",
+        "please hang up now",
+        "bye bye",
+        "thanks, goodbye",
+    ):
+        assert is_goodbye(text) is True, text
+    for text in (
+        "",
+        "hello",
+        "good morning",
+        "don't hang up",
+        "do not hang up",
+        "why did you hang up",
+        "what time is it",
+        "can you say goodbye to Ali for me",
+        "remind me to call Ali later",
+    ):
+        assert is_goodbye(text) is False, text
+
+
+async def test_goodbye_gets_a_time_aware_farewell_without_calling_groq():
+    settings = fast_settings()
+    expected = "Goodbye, sir. Good evening."  # 19:00 PKT
+    tts = FakeTTS(seconds=0.2, tags={GREETING_TEXT: TAG_GREETING, expected: TAG_REPLY})
+    brain = FakeBrain(transcripts=["okay, goodbye"], replies=["This reply must never be used."])
+    h = Harness(settings, brain, tts, wall_clock=lambda: pkt(19, 15).astimezone(timezone.utc))
+    await h.start()
+    assert await h.wait_listening()
+    await h.say(speech(0.3))
+    assert await wait_until(lambda: TAG_REPLY in h.tags(), 4.0)
+    assert await h.wait_listening()
+    assert brain.transcribe_calls  # the caller was still transcribed
+    assert brain.reply_calls == []  # no Groq chat call was spent on the goodbye
+    assert tts.calls == [GREETING_TEXT, expected]
+    assert h.session.history[-2:] == [
+        {"role": "user", "content": "okay, goodbye"},
+        {"role": "assistant", "content": expected},
+    ]
+
+    # A follow-up question still goes to the brain as usual (the unused goodbye reply was never
+    # requested, so the brain's reply queue still starts with it).
+    assert brain.replies == ["This reply must never be used."]
+    brain.replies = ["It is 7:15 PM, sir."]
+    tts.tags["It is 7:15 PM, sir."] = TAG_REPLY_2
+    brain.transcripts.append("what time is it?")
+    await h.say(speech(0.3))
+    assert await wait_until(lambda: TAG_REPLY_2 in h.tags(), 4.0)
+    await h.stop()
+    assert len(brain.reply_calls) == 1 and brain.reply_calls[0][1] == "what time is it?"
+
+
+@pytest.mark.parametrize(
+    ("local_timezone", "moment", "expected"),
+    [
+        ("Asia/Karachi", pkt(8, 0), "Goodbye, sir. Have a good morning."),
+        ("Asia/Karachi", pkt(13, 0), "Goodbye, sir. Have a good afternoon."),
+        ("Asia/Karachi", pkt(18, 0), "Goodbye, sir. Good evening."),
+        ("Asia/Karachi", pkt(23, 0), "Goodbye, sir. Good night."),
+        ("UTC", datetime(2026, 12, 29, 9, 0, tzinfo=timezone.utc), "Goodbye, sir. Have a good morning."),
+    ],
+)
+async def test_goodbye_uses_local_timezone_setting(local_timezone, moment, expected):
+    settings = fast_settings(LOCAL_TIMEZONE=local_timezone)
+    tts = FakeTTS(seconds=0.2, tags={GREETING_TEXT: TAG_GREETING, expected: TAG_REPLY})
+    brain = FakeBrain(transcripts=["bye"], replies=["unused"])
+    h = Harness(settings, brain, tts, wall_clock=lambda: moment)
+    await h.start()
+    assert await h.wait_listening()
+    await h.say(speech(0.3))
+    assert await wait_until(lambda: TAG_REPLY in h.tags(), 4.0)
+    await h.stop()
+    assert brain.reply_calls == []
+    assert tts.calls == [GREETING_TEXT, expected]

@@ -3,10 +3,12 @@ from __future__ import annotations
 import asyncio
 import imaplib
 import json
+import os
 import smtplib
 import sqlite3
 from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
+from pathlib import Path
 
 import pytest
 
@@ -23,6 +25,7 @@ from app.email_watcher import (
     email_fallback_opener,
     find_account,
     format_mailboxes_for_prompt,
+    is_google_data_sharing_notice,
     parse_email_accounts,
     parse_triage,
     send_email_text,
@@ -38,6 +41,8 @@ NOW = datetime(2026, 12, 29, 14, 0, tzinfo=UTC)  # 7:00 PM PKT
 @pytest.fixture(autouse=True)
 def _isolated_email_env(tmp_path, monkeypatch):
     monkeypatch.setenv("MEMORY_DB_PATH", str(tmp_path / "memory.db"))
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("EMAIL_STATE_PATH", str(tmp_path / "email_watcher_state.json"))
     monkeypatch.setenv("GROQ_API_KEY", "gsk_test")
     monkeypatch.setenv("GROQ_CHAT_MODEL", "openai/gpt-oss-20b")
     monkeypatch.delenv("GROQ_EMAIL_API_KEY", raising=False)
@@ -804,21 +809,47 @@ class FakeOpenerBrain:
 
 def make_watcher(
     *, accounts=None, sip=None, brain=None, triage_client=None, clock=None,
-    interval: float = EMAIL_POLL_SECONDS, cooldown: float = EMAIL_COOLDOWN_SECONDS, **settings_overrides,
+    interval: float = EMAIL_POLL_SECONDS, cooldown: float = EMAIL_COOLDOWN_SECONDS,
+    baselined: bool = True, state_path=None, **settings_overrides,
 ):
     settings = make_settings(**settings_overrides)
     sip = sip if sip is not None else FakeSip()
     brain = brain if brain is not None else FakeOpenerBrain()
     clock = clock if clock is not None else {"now": NOW}
+    account_list = [make_account("Work")] if accounts is None else list(accounts)
+    # Tests always point the watcher at an isolated state file (never the repo's ./data).
+    resolved_state = (
+        Path(state_path)
+        if state_path is not None
+        else Path(os.environ.get("EMAIL_STATE_PATH") or (Path(settings.data_dir) / "email_watcher_state.json"))
+    )
+    state_path = resolved_state
+    if baselined:
+        # Most tests exercise a long-running watcher: its mailboxes are already baselined in the
+        # state file, so the first tick triages new mail instead of recording a startup baseline.
+        # Pass baselined=False to test the real first-start baseline behaviour.
+        target = resolved_state
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(
+            json.dumps({
+                "version": 1,
+                "mailboxes": {
+                    account.name: {"seen": [], "baseline_at": NOW.isoformat(), "last_alerted_at": None}
+                    for account in account_list
+                },
+            }),
+            encoding="utf-8",
+        )
     watcher = EmailWatcher(
         settings=settings,
         sip=sip,
         brain=brain,
-        accounts=[make_account("Work")] if accounts is None else accounts,
+        accounts=account_list,
         interval=interval,
         cooldown=cooldown,
         now=lambda: clock["now"],
         triage_client=triage_client,
+        state_path=state_path,
     )
     return watcher, sip, brain, clock
 
@@ -1132,6 +1163,235 @@ async def test_watcher_true_cooldown_is_configured_for_ten_minutes_and_uses_sett
     # A reminder text is never attached to an email call (and vice versa).
     assert sip.calls[0]["reminder"] == ""
     assert sip.calls[0]["email_context"]["mailbox"] == "Work"
+
+# --------------------------------------------------------------------------- startup baseline and persisted seen state
+async def test_initial_startup_baseline_records_existing_mail_as_seen_without_calling(monkeypatch):
+    work = make_account("Work")
+    personal = make_account("Personal")
+    inbox(work, email_raw(message_id="<old1@example.com>"), email_raw(message_id="<old2@example.com>"))
+    inbox(personal, email_raw(message_id="<p-old@example.com>"))
+    _use_fake_imap(monkeypatch)
+    groq = FakeGroq(triage_json(True, "Ali asked if you are free for dinner tonight."))
+    # No state file yet: the first poll is the startup baseline.
+    watcher, sip, brain, clock = make_watcher(accounts=[work, personal], triage_client=groq, baselined=False)
+
+    assert await watcher.tick() is None
+    assert sip.calls == [] and brain.calls == []
+    assert groq.calls == []  # existing mail is never triaged during the baseline
+    for message_id in ("<old1@example.com>", "<old2@example.com>", "<p-old@example.com>"):
+        assert memory.is_email_seen(message_id) is True
+        assert memory.get_seen_email(message_id)["important"] is False
+    state = json.loads(Path(watcher.state_path).read_text(encoding="utf-8"))
+    assert set(state["mailboxes"]["Work"]["seen"]) == {"<old1@example.com>", "<old2@example.com>"}
+    assert state["mailboxes"]["Personal"]["seen"] == ["<p-old@example.com>"]
+    assert state["mailboxes"]["Work"]["baseline_at"] and state["mailboxes"]["Personal"]["baseline_at"]
+    assert state["mailboxes"]["Work"]["last_alerted_at"] is None
+
+    # Mail that arrives after startup is still triaged and announced on the very next poll.
+    inbox(
+        work,
+        email_raw(message_id="<old1@example.com>"),
+        email_raw(message_id="<old2@example.com>"),
+        email_raw(message_id="<new@example.com>"),
+    )
+    announced = await watcher.tick()
+    assert isinstance(announced, FetchedEmail) and announced.message_id == "<new@example.com>"
+    assert len(sip.calls) == 1 and len(groq.calls) == 1 and len(brain.calls) == 1
+    state = json.loads(Path(watcher.state_path).read_text(encoding="utf-8"))
+    assert "<new@example.com>" in state["mailboxes"]["Work"]["seen"]
+    assert state["mailboxes"]["Work"]["last_alerted_at"]
+
+
+async def test_seen_state_json_suppresses_old_mail_after_restart_even_without_memory_db(monkeypatch):
+    work = make_account("Work")
+    inbox(work, email_raw(message_id="<w1@example.com>"))
+    _use_fake_imap(monkeypatch)
+    groq = FakeGroq(triage_json(True, "Ali asked if you are free for dinner tonight."))
+    first, sip, brain, _ = make_watcher(accounts=[work], triage_client=groq)
+
+    assert (await first.tick()).message_id == "<w1@example.com>"
+    assert len(sip.calls) == 1 and len(groq.calls) == 1
+    state_file = Path(first.state_path)
+    state = json.loads(state_file.read_text(encoding="utf-8"))
+    assert "<w1@example.com>" in state["mailboxes"]["Work"]["seen"]
+    assert state["mailboxes"]["Work"]["last_alerted_at"]
+
+    # Simulate a container restart/redeploy: brand-new watcher and process, the memory database is
+    # gone (or was never on a persistent volume), but the JSON state file survived.
+    Path(memory.default_db_path()).unlink()
+    restarted, sip2, brain2, _ = make_watcher(
+        accounts=[work], triage_client=FakeGroq(triage_json(True, "Ali wrote again.")), baselined=False
+    )
+    assert restarted.state_path == state_file
+    assert await restarted.tick() is None
+    assert sip2.calls == [] and brain2.calls == []
+    # The persisted ID is enough on its own: the email is not even re-triaged.
+    hot = FakeGroq(triage_json(True, "Ali wrote again."))
+    restarted2, sip3, brain3, _ = make_watcher(accounts=[work], triage_client=hot, baselined=False)
+    assert await restarted2.tick() is None
+    assert hot.calls == [] and sip3.calls == []
+    assert not Path(memory.default_db_path()).exists() or memory.is_email_seen("<w1@example.com>")
+
+    # New mail after the restart still gets triaged and announced.
+    inbox(work, email_raw(message_id="<w1@example.com>"), email_raw(message_id="<w2@example.com>"))
+    announced = await restarted.tick()
+    assert announced.message_id == "<w2@example.com>"
+    assert len(sip2.calls) == 1 and len(hot.calls) == 0 and len(restarted._triage_client.calls) == 1
+
+
+async def test_missing_or_corrupt_state_file_falls_back_to_startup_baseline(tmp_path, monkeypatch):
+    work = make_account("Work")
+    inbox(work, email_raw(message_id="<w1@example.com>"))
+    _use_fake_imap(monkeypatch)
+    state_file = tmp_path / "email_state.json"
+
+    # Missing file: baseline on the first tick, no Groq, no call.
+    groq = FakeGroq(triage_json(True, "Ali asked if you are free for dinner tonight."))
+    watcher, sip, brain, _ = make_watcher(
+        accounts=[work], triage_client=groq, baselined=False, state_path=state_file
+    )
+    assert await watcher.tick() is None
+    assert sip.calls == [] and groq.calls == [] and memory.is_email_seen("<w1@example.com>")
+    saved = json.loads(state_file.read_text(encoding="utf-8"))
+    assert saved["mailboxes"]["Work"]["seen"] == ["<w1@example.com>"]
+
+    # Corrupt file: treated like no state at all, so old mail is baselined again and never alerts.
+    Path(memory.default_db_path()).unlink()
+    state_file.write_text("{not valid json", encoding="utf-8")
+    groq2 = FakeGroq(triage_json(True, "Ali asked if you are free for dinner tonight."))
+    watcher2, sip2, brain2, _ = make_watcher(
+        accounts=[work], triage_client=groq2, baselined=False, state_path=state_file
+    )
+    assert await watcher2.tick() is None
+    assert sip2.calls == [] and groq2.calls == []
+    repaired = json.loads(state_file.read_text(encoding="utf-8"))
+    assert repaired["mailboxes"]["Work"]["baseline_at"]
+    assert repaired["mailboxes"]["Work"]["seen"] == ["<w1@example.com>"]
+
+
+async def test_failed_baseline_fetch_is_retried_and_never_alerts_before_it_succeeds(monkeypatch):
+    work = make_account("Work")
+    inbox(work, email_raw(message_id="<w1@example.com>"), login_error=imaplib.IMAP4.error("authentication failed"))
+    _use_fake_imap(monkeypatch)
+    groq = FakeGroq(triage_json(True, "Ali asked if you are free for dinner tonight."))
+    watcher, sip, brain, _ = make_watcher(accounts=[work], triage_client=groq, baselined=False)
+
+    # IMAP down at startup: nothing is baselined, nothing is called, and the mailbox is not triaged.
+    assert await watcher.tick() is None
+    assert sip.calls == [] and groq.calls == [] and brain.calls == []
+    state_file = Path(watcher.state_path)
+    state = json.loads(state_file.read_text(encoding="utf-8")) if state_file.exists() else {"mailboxes": {}}
+    assert not state["mailboxes"].get("Work", {}).get("baseline_at")
+
+    # Once IMAP recovers, the next tick records the old mail as seen without calling.
+    inbox(work, email_raw(message_id="<w1@example.com>"))
+    assert await watcher.tick() is None
+    assert sip.calls == [] and groq.calls == [] and memory.is_email_seen("<w1@example.com>")
+    state = json.loads(Path(watcher.state_path).read_text(encoding="utf-8"))
+    assert state["mailboxes"]["Work"]["baseline_at"]
+
+    # Only mail arriving after the baseline is announced.
+    inbox(work, email_raw(message_id="<w1@example.com>"), email_raw(message_id="<w2@example.com>"))
+    announced = await watcher.tick()
+    assert announced.message_id == "<w2@example.com>" and len(sip.calls) == 1 and len(groq.calls) == 1
+
+
+# --------------------------------------------------------------------------- Google account data-sharing notices
+def test_google_account_data_sharing_notice_phrases_are_detected_for_the_google_sender():
+    for subject, body in (
+        ("You shared some Google Account data with Reave", "You shared some Google Account data with Reave."),
+        ("Data sharing update", "You shared your account data with Reave on 29 December."),
+        ("Sharing update", "You shared account data with an app called Reave."),
+    ):
+        notice = sample_item(sender="Google <noreply-accounts@google.com>", subject=subject, body=body)
+        assert is_google_data_sharing_notice(notice) is True
+    # Same wording from another sender, or the Google sender without the sharing wording, is not filtered.
+    assert is_google_data_sharing_notice(
+        sample_item(sender="Ali <ali@example.com>", subject="You shared some Google Account data with me")
+    ) is False
+    assert is_google_data_sharing_notice(
+        sample_item(sender="Google <noreply-accounts@google.com>", subject="Welcome to Google", body="Hello there.")
+    ) is False
+
+
+def test_google_account_data_sharing_notices_are_ignored_without_asking_groq():
+    notice = sample_item(
+        sender="Google <noreply-accounts@google.com>",
+        subject="You shared some Google Account data with Reave",
+        body="You shared some Google Account data with Reave. You can review this in your Google Account.",
+        message_id="<share@example.com>",
+    )
+    groq = FakeGroq(triage_json(True, "Google shared account data with Reave."))
+    result = triage_and_record(notice, client=groq)
+    assert result["important"] is False and result["summary"] == "" and result["failed"] is False
+    assert groq.calls == []  # deterministic pre-filter skipped the LLM entirely
+    stored = memory.get_seen_email("<share@example.com>")
+    assert stored is not None and stored["important"] is False
+    # The triage prompt also tells the model to ignore these notices.
+    assert "shared some Google Account data with" in email_watcher.TRIAGE_INSTRUCTION
+    assert "security alerts" in email_watcher.TRIAGE_INSTRUCTION.lower()
+
+
+def test_google_security_alerts_still_go_to_triage_and_stay_important():
+    for index, (subject, body) in enumerate((
+        ("Security alert", "A new sign-in on Windows. If this wasn't you, secure your account."),
+        ("Your Google Account password was changed", "Your password was changed. If you didn't do this, reset it now."),
+        ("2-Step Verification was turned off", "2-Step Verification was turned off for your account."),
+    )):
+        alert = sample_item(
+            sender="Google <no-reply@accounts.google.com>", subject=subject, body=body,
+            message_id=f"<security-{index}@example.com>",
+        )
+        assert is_google_data_sharing_notice(alert) is False
+    alert = sample_item(
+        sender="Google <no-reply@accounts.google.com>",
+        subject="Security alert",
+        body="A new sign-in on Windows. If this wasn't you, secure your account.",
+        message_id="<alert@example.com>",
+    )
+    groq = FakeGroq(triage_json(True, "Google flagged a new sign-in to your account."))
+    result = triage_and_record(alert, client=groq)
+    assert result["important"] is True and len(groq.calls) == 1
+    assert "Security alert" in groq.calls[0]["json"]["messages"][1]["content"]
+    assert memory.get_seen_email("<alert@example.com>")["important"] is True
+
+
+async def test_watcher_skips_google_data_sharing_notice_but_alerts_on_security_alert(monkeypatch):
+    work = make_account("Work")
+    inbox(
+        work,
+        email_raw(
+            sender="Google <noreply-accounts@google.com>",
+            subject="You shared some Google Account data with Reave",
+            body="You shared some Google Account data with Reave.",
+            message_id="<share@example.com>",
+        ),
+        email_raw(
+            sender="Google <no-reply@accounts.google.com>",
+            subject="Security alert",
+            body="A new sign-in on Windows. If this wasn't you, secure your account.",
+            message_id="<alert@example.com>",
+        ),
+    )
+    _use_fake_imap(monkeypatch)
+    groq = FakeGroq(triage_json(True, "Google flagged a new sign-in to your account."))
+    watcher, sip, brain, clock = make_watcher(accounts=[work], triage_client=groq)
+
+    # Newest first: the real security alert is triaged and announced.
+    announced = await watcher.tick()
+    assert isinstance(announced, FetchedEmail) and announced.message_id == "<alert@example.com>"
+    assert len(groq.calls) == 1 and len(sip.calls) == 1
+    assert memory.get_seen_email("<alert@example.com>")["important"] is True
+
+    # After the announcement cooldown, the data-sharing notice is recorded as seen without any
+    # Groq request or call.
+    clock["now"] = NOW + timedelta(minutes=11)
+    assert await watcher.tick() is None
+    assert len(groq.calls) == 1 and len(sip.calls) == 1
+    assert memory.get_seen_email("<share@example.com>")["important"] is False
+    state = json.loads(Path(watcher.state_path).read_text(encoding="utf-8"))
+    assert "<share@example.com>" in state["mailboxes"]["Work"]["seen"]
+
 
 # --------------------------------------------------------------------------- system prompt mailbox list
 def test_format_mailboxes_for_prompt_lists_names_and_addresses_but_never_passwords():

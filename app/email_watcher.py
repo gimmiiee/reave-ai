@@ -38,6 +38,7 @@ import ssl
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from email.header import decode_header
 from email.message import EmailMessage
 from email.message import Message
@@ -67,6 +68,21 @@ MAIL_TIMEOUT_SECONDS = 30.0
 EMAIL_POLL_SECONDS = 300.0
 EMAIL_COOLDOWN_SECONDS = 600.0
 
+# Small JSON file (default <DATA_DIR>/email_watcher_state.json) holding the Message-IDs already
+# seen per mailbox, so a container restart or redeploy never re-alerts on old mail.
+DEFAULT_EMAIL_STATE_FILENAME = "email_watcher_state.json"
+EMAIL_STATE_VERSION = 1
+MAX_STATE_SEEN_IDS = 500
+
+# Automated Google Sign-In / OAuth account data-sharing notices are routine noise. Real Google
+# security alerts come from a different address and use different wording, so they still alert.
+GOOGLE_DATA_SHARING_SENDER = "noreply-accounts@google.com"
+GOOGLE_DATA_SHARING_PHRASES = (
+    "you shared some google account data with",
+    "shared your account data with",
+    "shared account data with",
+)
+
 GROQ_CHAT_URL = "https://api.groq.com/openai/v1/chat/completions"
 DEFAULT_EMAIL_MODEL = "openai/gpt-oss-20b"
 
@@ -76,7 +92,10 @@ TRIAGE_INSTRUCTION = (
     "real person writing about something that needs their attention (work, family, bills, "
     "appointments, requests, deadlines, invitations). Ignore promotions, newsletters, marketing, "
     "sales offers, receipts, shipping updates, automated alerts, social media notifications and "
-    "other machine-generated noise. Reply with ONLY a JSON object of the form "
+    "other machine-generated noise. Always ignore automated Google \"You shared some Google Account "
+    "data with ...\" notifications from noreply-accounts@google.com; they are routine and never "
+    "important. Real Google security alerts (suspicious sign-ins, password changes, 2FA disabled, "
+    "new unrecognized devices) ARE important. Reply with ONLY a JSON object of the form "
     '{"important": true or false, "summary": "..."} where summary is one short spoken sentence '
     "under 25 words saying who wrote and what they want, with no markdown, links or symbols."
 )
@@ -480,6 +499,20 @@ def email_triage_credentials(settings: Any = None) -> tuple[str, str]:
     return key, chat_model or DEFAULT_EMAIL_MODEL
 
 
+def is_google_data_sharing_notice(item: FetchedEmail) -> bool:
+    """True for automated Google \"You shared some Google Account data with ...\" notifications.
+
+    These are routine Google Sign-In / OAuth sharing receipts from noreply-accounts@google.com.
+    Real Google security alerts (suspicious sign-ins, password changes, 2FA disabled, new
+    unrecognized devices) use a different sender and wording, so they are never matched here.
+    """
+    _, address = parseaddr(str(item.sender or ""))
+    if address.strip().lower() != GOOGLE_DATA_SHARING_SENDER:
+        return False
+    haystack = " ".join(f"{item.subject or ''} {item.body or ''}".lower().split())
+    return any(phrase in haystack for phrase in GOOGLE_DATA_SHARING_PHRASES)
+
+
 def triage_email(
     item: FetchedEmail,
     *,
@@ -499,6 +532,11 @@ def triage_email(
     otherwise GROQ_EMAIL_API_KEY / GROQ_EMAIL_MODEL are used, falling back to the main Groq settings.
     """
     fallback = {"important": False, "summary": "", "ok": False}
+    if is_google_data_sharing_notice(item):
+        # Deterministic pre-filter: routine Google account data-sharing notices never reach Groq
+        # and never trigger a call.
+        logger.info("Ignoring Google account data-sharing notification in mailbox %s", item.mailbox)
+        return {"important": False, "summary": "", "ok": True}
     env_key, env_model = email_triage_credentials()
     key = (api_key if api_key is not None else env_key).strip()
     if not key:
@@ -821,6 +859,7 @@ class EmailWatcher:
         cooldown: float = EMAIL_COOLDOWN_SECONDS,
         now: Callable[[], datetime] | None = None,
         triage_client: Any = None,
+        state_path: str | os.PathLike[str] | None = None,
     ) -> None:
         self._settings = settings
         self._sip = sip
@@ -833,6 +872,15 @@ class EmailWatcher:
         self._task: asyncio.Task | None = None
         self._stopping = False
         self._last_call_at: datetime | None = None
+        # Persistent seen-state: message IDs already handled (or recorded during the startup
+        # baseline) per mailbox. Keeping it on disk stops a restart or redeploy from dialling
+        # about mail that was already seen; without the file the first poll baselines instead.
+        self._state_path = (
+            Path(state_path)
+            if state_path is not None
+            else self._default_state_path(settings)
+        )
+        self._state = self._load_state()
 
     @property
     def running(self) -> bool:
@@ -841,6 +889,165 @@ class EmailWatcher:
     @property
     def accounts(self) -> list[EmailAccount]:
         return list(self._accounts)
+
+    @property
+    def state_path(self) -> Path:
+        return self._state_path
+
+    @staticmethod
+    def _default_state_path(settings: Any) -> Path:
+        explicit = getattr(settings, "email_state_path", None)
+        if explicit:
+            return Path(explicit)
+        data_dir = getattr(settings, "data_dir", None) or "./data"
+        return Path(data_dir) / DEFAULT_EMAIL_STATE_FILENAME
+
+    # ------------------------------------------------------------------ persistent seen state
+    def _load_state(self) -> dict:
+        path = self._state_path
+        try:
+            text = path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return {"version": EMAIL_STATE_VERSION, "mailboxes": {}}
+        except OSError as exc:
+            logger.warning(
+                "Could not read email watcher state %s (%s); falling back to a startup baseline",
+                path, exc.__class__.__name__,
+            )
+            return {"version": EMAIL_STATE_VERSION, "mailboxes": {}}
+        try:
+            data = json.loads(text)
+        except ValueError:
+            logger.warning(
+                "Email watcher state %s is not valid JSON; falling back to a startup baseline", path
+            )
+            return {"version": EMAIL_STATE_VERSION, "mailboxes": {}}
+        if not isinstance(data, dict) or not isinstance(data.get("mailboxes"), dict):
+            logger.warning(
+                "Email watcher state %s has an unexpected shape; falling back to a startup baseline", path
+            )
+            return {"version": EMAIL_STATE_VERSION, "mailboxes": {}}
+        mailboxes: dict[str, dict] = {}
+        for name, entry in data["mailboxes"].items():
+            if not isinstance(entry, dict):
+                continue
+            raw_seen = entry.get("seen")
+            seen: list[str] = []
+            if isinstance(raw_seen, list):
+                for value in raw_seen:
+                    if isinstance(value, str) and value.strip() and value not in seen:
+                        seen.append(value)
+            mailboxes[str(name)] = {
+                "seen": seen[-MAX_STATE_SEEN_IDS:],
+                "baseline_at": str(entry.get("baseline_at") or ""),
+                "last_alerted_at": entry.get("last_alerted_at") or None,
+            }
+        return {"version": EMAIL_STATE_VERSION, "mailboxes": mailboxes}
+
+    def _save_state(self) -> bool:
+        """Write the state file atomically (temp file + replace). Never raises."""
+        path = self._state_path
+        tmp = path.with_name(path.name + ".tmp")
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp.write_text(
+                json.dumps(self._state, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+                encoding="utf-8",
+            )
+            os.replace(tmp, path)
+            return True
+        except OSError as exc:
+            logger.warning(
+                "Could not save email watcher state to %s (%s); old mail stays suppressed only in memory",
+                path, exc.__class__.__name__,
+            )
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return False
+
+    def _mailbox_state(self, name: str) -> dict:
+        mailboxes = self._state.setdefault("mailboxes", {})
+        entry = mailboxes.get(name)
+        if not isinstance(entry, dict):
+            entry = {"seen": [], "baseline_at": "", "last_alerted_at": None}
+            mailboxes[name] = entry
+        if not isinstance(entry.get("seen"), list):
+            entry["seen"] = []
+        return entry
+
+    def _is_baselined(self, name: str) -> bool:
+        entry = self._state.get("mailboxes", {}).get(name)
+        return isinstance(entry, dict) and bool(entry.get("baseline_at"))
+
+    def _is_known(self, mailbox: str, message_id: str) -> bool:
+        entry = self._state.get("mailboxes", {}).get(mailbox)
+        return isinstance(entry, dict) and message_id in entry.get("seen", [])
+
+    def _remember_seen(self, mailbox: str, message_id: str, *, save: bool = True) -> None:
+        if not message_id:
+            return
+        entry = self._mailbox_state(mailbox)
+        if message_id in entry["seen"]:
+            return
+        entry["seen"].append(message_id)
+        if len(entry["seen"]) > MAX_STATE_SEEN_IDS:
+            del entry["seen"][: len(entry["seen"]) - MAX_STATE_SEEN_IDS]
+        if save:
+            self._save_state()
+
+    async def _baseline_mailbox(self, account: EmailAccount, now: datetime) -> bool:
+        """Record the mailbox's current unread mail as seen without triaging, calling or alerting.
+
+        Runs once per mailbox when there is no saved state (first start, wiped data volume or
+        corrupt/missing state file). Returns False when the mailbox could not be read; it then
+        stays unbaselined and is retried on the next tick, and is never alerted on meanwhile.
+        """
+        try:
+            fetched, error = await asyncio.to_thread(_fetch_account, account, now=now)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning(
+                "Startup baseline check failed for mailbox %s (%s); will retry on the next tick",
+                account.name, exc.__class__.__name__,
+            )
+            return False
+        if error is not None:
+            logger.warning(
+                "Startup baseline check failed for mailbox %s (%s); will retry on the next tick",
+                account.name, error[:200],
+            )
+            return False
+        for item in fetched:
+            try:
+                await asyncio.to_thread(
+                    memory.mark_email_seen,
+                    item.message_id,
+                    mailbox=item.mailbox,
+                    sender=item.sender,
+                    subject=item.subject,
+                    email_date=item.date,
+                    important=False,
+                    summary="",
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning(
+                    "Could not record baseline email %s in seen_emails (%s)",
+                    item.message_id[:80], exc.__class__.__name__,
+                )
+            self._remember_seen(account.name, item.message_id, save=False)
+        entry = self._mailbox_state(account.name)
+        entry["baseline_at"] = now.isoformat(timespec="seconds")
+        self._save_state()
+        logger.info(
+            "Startup baseline for mailbox %s: recorded %d existing unread email(s) as seen without calling",
+            account.name, len(fetched),
+        )
+        return True
 
     def start(self) -> None:
         """Start the background loop on the running event loop (idempotent)."""
@@ -891,6 +1098,11 @@ class EmailWatcher:
         if not self._accounts:
             return None
         now = _utc(self._now())
+        # First run for any mailbox without saved state: baseline its current unread mail as seen
+        # so a restart or redeploy never re-alerts on old emails. Baseline itself never calls.
+        for account in self._accounts:
+            if not self._is_baselined(account.name):
+                await self._baseline_mailbox(account, now)
         if bool(getattr(self._sip, "call_active", False)):
             return None
         if not bool(getattr(self._sip, "registered", False)):
@@ -903,6 +1115,10 @@ class EmailWatcher:
         # we look at is recorded as seen (with its triage result) so it is never announced or
         # triaged a second time, even if the call itself cannot be placed right now.
         for account in self._accounts:
+            if not self._is_baselined(account.name):
+                # The startup baseline for this mailbox has not succeeded yet; never alert on mail
+                # we could not baseline first.
+                continue
             try:
                 fetched, _error = await asyncio.to_thread(_fetch_account, account, now=now)
             except asyncio.CancelledError:
@@ -911,6 +1127,8 @@ class EmailWatcher:
                 logger.warning("Email check failed for mailbox %s (%s)", account.name, exc.__class__.__name__)
                 continue
             for item in fetched:
+                if self._is_known(account.name, item.message_id):
+                    continue
                 try:
                     seen = await asyncio.to_thread(memory.is_email_seen, item.message_id)
                 except Exception as exc:
@@ -919,6 +1137,9 @@ class EmailWatcher:
                     )
                     return None
                 if seen:
+                    # Seen before (for example by check_emails or an older run): keep it in the
+                    # persistent watcher state too so a restart stays quiet about it.
+                    self._remember_seen(account.name, item.message_id)
                     continue
                 try:
                     result = await asyncio.to_thread(
@@ -941,6 +1162,8 @@ class EmailWatcher:
                         account.name,
                     )
                     return None
+                # Record the handled Message-ID in the persistent state file so it survives restarts.
+                self._remember_seen(account.name, item.message_id)
                 if not result.get("important"):
                     continue
                 if bool(getattr(self._sip, "call_active", False)) or not bool(
@@ -982,6 +1205,9 @@ class EmailWatcher:
             )
             return False
         self._last_call_at = now
+        if mailbox:
+            self._mailbox_state(mailbox)["last_alerted_at"] = now.isoformat(timespec="seconds")
+            self._save_state()
         logger.info(
             "Important email in %s from %s placed an outbound call to %s: %s",
             mailbox, sender, target, opener[:160],

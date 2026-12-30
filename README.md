@@ -192,7 +192,9 @@ Add an **HTTP Request** node:
 6. **Barge-in:** if you start talking while JARVIS is speaking (600 ms of speech), playback stops and what you said is treated as the next question.
 7. **Errors:** a tool/API failure is spoken as a short apology and is not remembered in the conversation history. The call stays up. The call ends automatically after `MAX_CALL_MINUTES` (30) or when either side hangs up.
 
-History keeps the last `MAX_HISTORY_MESSAGES` (12) messages per call. The only things that carry over between calls are the facts stored in `data/memory.db` (table `memories`, written by `remember_fact` and removed by `forget_fact`) pending reminders (table `reminders`) and already-triaged email Message-IDs (table `seen_emails`); delete that file or the `jarvis-data` volume to wipe them.
+History keeps the last `MAX_HISTORY_MESSAGES` (12) messages per call. The only things that carry over between calls are the facts stored in `data/memory.db` (table `memories`, written by `remember_fact` and removed by `forget_fact`) pending reminders (table `reminders`) and already-triaged email Message-IDs (table `seen_emails` + `data/email_watcher_state.json`); delete those files or the `jarvis-data` volume to wipe them.
+
+When the caller says goodbye ("bye", "goodbye", "good bye", "see you", "hang up", optionally with politeness like "okay, bye" or "thanks, goodbye"), the session answers with a fixed time-aware farewell in the caller's local timezone (`LOCAL_TIMEZONE`, default `Asia/Karachi`, UTC+5) **without spending a Groq chat request**: "Goodbye, sir. Have a good morning." from 05:00 to 11:59, "Goodbye, sir. Have a good afternoon." from 12:00 to 16:59, "Goodbye, sir. Good evening." from 17:00 to 20:59, and "Goodbye, sir. Good night." from 21:00 to 04:59. The same rule is in the prompt as a backup.
 
 ### Groq rate limits
 
@@ -253,8 +255,10 @@ EMAIL_ACCOUNTS_JSON=[{"name":"Work","imap_host":"imap.example.com","imap_port":9
 Every 5 minutes the watcher checks each configured mailbox and triages new mail with Groq (`GROQ_EMAIL_MODEL`, falling back to `GROQ_CHAT_MODEL`; default `openai/gpt-oss-20b`), using `GROQ_EMAIL_API_KEY` if set or else `GROQ_API_KEY`:
 
 - Only **unread** (`UNSEEN`) messages from the last 24 hours are considered, newest first, fetched read-only with `BODY.PEEK[]` so checking mail never marks it read in your mail app. Up to 25 messages per mailbox are inspected and each body is trimmed to about 400 characters of plain text.
-- Groq decides whether each email is `important` and writes a one-sentence spoken summary. Promotions, newsletters and automated noise are marked not important.
-- Every **successfully** triaged Message-ID is written to the `seen_emails` table in `data/memory.db` (first write wins), so each email is triaged and announced at most once, even across restarts. Mail without a Message-ID header gets a stable synthetic one. If the Groq triage request fails (a 429, a network error, an unreadable answer), that email is not recorded at all; the watcher stops that poll and tries again on the next 5-minute pass.
+- **Startup baseline:** on the first poll for a mailbox with no saved state (fresh container, wiped data volume, missing or corrupt state file), every unread email currently in that mailbox is recorded as seen **without** triaging it or placing any call, so a restart or redeploy never rings about old mail. Only mail that arrives after the baseline is announced. If the mail server cannot be read during the baseline, that mailbox stays unannounced and the baseline is retried on the next tick.
+- **Persistent seen state:** the watcher keeps each mailbox's seen Message-IDs and last-alerted time in a small JSON file at `EMAIL_STATE_PATH` (default `<DATA_DIR>/email_watcher_state.json`, inside the `jarvis-data` volume in Docker), written atomically. On restart it loads that file first; even if `memory.db` is lost, already-seen mail is not triaged or announced again. Every Message-ID is also written to the `seen_emails` table in `data/memory.db` (first write wins). Mail without a Message-ID header gets a stable synthetic one.
+- **Filtered noise:** routine automated Google "You shared some Google Account data with ..." / "shared your account data with" / "shared account data with" notifications from `noreply-accounts@google.com` are ignored by a deterministic pre-filter (no Groq request) and recorded as not important; the triage prompt says the same. Real Google security alerts (suspicious sign-ins, password changes, 2FA disabled, new unrecognized devices) are not matched and alert normally.
+- Groq decides whether each email is `important` and writes a one-sentence spoken summary. Promotions, newsletters and automated noise are marked not important. If the Groq triage request fails (a 429, a network error, an unreadable answer), that email is not recorded at all; the watcher stops that poll and tries again on the next 5-minute pass.
 - When an important email arrives, no call is active, SIP is registered and at least 10 minutes have passed since the last announcement call, Groq writes a casual one-sentence opener addressing the caller as "sir" and naming the mailbox, sender and gist, and JARVIS rings `TARGET_SIP_URI`. If Groq fails: "Quick heads-up, sir, from your Work mailbox: Ali asked if you are free for dinner tonight."
 - One call is placed per tick; if several important emails arrive together, the rest wait out the 10-minute cooldown.
 
@@ -322,8 +326,10 @@ Email triage (both the background watcher and `check_emails`) uses `GROQ_EMAIL_A
 | `VAD_MIN_THRESHOLD_DB` / `VAD_NOISE_MARGIN_DB` | `-46` / `7` | VAD sensitivity; the noise floor adapts during a call |
 | `MAX_CALL_MINUTES` | `30` | Automatic hang-up |
 | `MAX_HISTORY_MESSAGES` | `12` | Per-call conversation memory (lower = fewer tokens per Groq request) |
-| `DATA_DIR` | `/app/data` in Docker, `./data` locally | Phrase cache and `memory.db`; backed by the `jarvis-data` volume |
+| `LOCAL_TIMEZONE` | `Asia/Karachi` | Timezone for time-aware goodbye replies (IANA name or `UTC+5` style offset; Asia/Karachi works without tzdata) |
+| `DATA_DIR` | `/app/data` in Docker, `./data` locally | Phrase cache, `memory.db` and the email watcher state; backed by the `jarvis-data` volume |
 | `MEMORY_DB_PATH` | `<DATA_DIR>/memory.db` | Optional override for the long-term memory database file |
+| `EMAIL_STATE_PATH` | `<DATA_DIR>/email_watcher_state.json` | Optional override for the email watcher's JSON seen-state file (delete it to re-baseline on the next start) |
 | `FFMPEG_BIN` | `ffmpeg` | |
 | `LOG_LEVEL` | `INFO` | Set `DEBUG` for SIP events |
 
