@@ -2,7 +2,15 @@ from __future__ import annotations
 
 import pytest
 
-from app.config import ACK_TEXT, FILLER_TEXT, GREETING_TEXT, ConfigError, Settings
+from app.config import (
+    ACK_TEXT,
+    DEFAULT_OWNER_NAME,
+    DEFAULT_TARGET_SIP_URI,
+    FILLER_TEXT,
+    GREETING_TEXT,
+    ConfigError,
+    Settings,
+)
 from conftest import env, make_settings
 
 REQUIRED = ("SIP_USERNAME", "SIP_PASSWORD", "USER_SIP_URI", "GROQ_API_KEY", "FISH_API_KEY", "TRIGGER_SECRET")
@@ -15,6 +23,7 @@ def test_settings_from_env_defaults():
     assert settings.sip_transport == "tls"
     assert settings.sip_effective_port == 5061
     assert settings.user_sip_uri == "sip:owner@sip.linphone.org"
+    assert settings.owner_name == DEFAULT_OWNER_NAME == "Owner"
     assert settings.fish_voice_id == "88b183bfbdda44a09ad4474712b967f4"
     assert settings.fish_model == "s3-pro-free"
     assert settings.groq_chat_model == "openai/gpt-oss-20b"
@@ -174,15 +183,27 @@ def test_invalid_values_raise():
         make_settings(BARGE_IN="maybe")
 
 
-def test_reminder_target_uri_defaults_and_is_configurable():
+def test_reminder_target_uri_defaults_to_user_uri_and_is_configurable():
+    # No personal SIP address is baked in: the constant is blank and an unset TARGET_SIP_URI
+    # falls back to the owner's own USER_SIP_URI so reminder calls keep working.
+    assert DEFAULT_TARGET_SIP_URI == ""
     settings = make_settings()
-    assert settings.target_sip_uri == "sip:ghilman@sip.linphone.org"
-    assert "reminder_target=sip:ghilman@sip.linphone.org" in settings.describe()
+    assert settings.target_sip_uri == "sip:owner@sip.linphone.org"
+    assert "reminder_target=sip:owner@sip.linphone.org" in settings.describe()
+    assert make_settings(TARGET_SIP_URI="").target_sip_uri == "sip:owner@sip.linphone.org"
+    assert make_settings(TARGET_SIP_URI="   ").target_sip_uri == "sip:owner@sip.linphone.org"
     assert make_settings(TARGET_SIP_URI="owner").target_sip_uri == "sip:owner@sip.linphone.org"
     assert (
         make_settings(TARGET_SIP_URI="sip:friend@sip.linphone.org").target_sip_uri
         == "sip:friend@sip.linphone.org"
     )
+
+
+def test_owner_name_defaults_and_is_configurable():
+    assert make_settings().owner_name == "Owner"
+    assert make_settings(OWNER_NAME="").owner_name == "Owner"
+    assert make_settings(OWNER_NAME="   ").owner_name == "Owner"
+    assert make_settings(OWNER_NAME="  Ada   Lovelace ").owner_name == "Ada Lovelace"
 
 
 def test_ack_can_be_enabled_explicitly():

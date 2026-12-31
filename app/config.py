@@ -18,8 +18,12 @@ GREETING_TEXT = "JARVIS here, sir. How may I help?"
 ACK_TEXT = "Yes, sir."
 FILLER_TEXT = "One moment, sir."
 
-# Where proactive reminder calls ring when TARGET_SIP_URI is not set.
-DEFAULT_TARGET_SIP_URI = "sip:ghilman@sip.linphone.org"
+# Fallback for proactive reminder calls when TARGET_SIP_URI is not set. Empty by design:
+# Settings.from_env falls back to USER_SIP_URI, so no personal SIP address is hardcoded.
+DEFAULT_TARGET_SIP_URI = ""
+
+# Name used when the owner's name is not configured through OWNER_NAME.
+DEFAULT_OWNER_NAME = "Owner"
 
 # Chat models tried in order when the primary GROQ_CHAT_MODEL is rate-limited (HTTP 429).
 DEFAULT_GROQ_FALLBACK_MODELS = "openai/gpt-oss-120b,qwen/qwen3.8-27b"
@@ -102,6 +106,10 @@ class Settings:
     sip_tls_ca_file: str = "/etc/ssl/certs/ca-certificates.crt"
     sip_tls_verify: bool = True
     sip_registrar_uri: str = ""
+
+    # --- Caller / persona ---
+    # Optional display name for the caller used in the speech-recognition hint and system prompt.
+    owner_name: str = DEFAULT_OWNER_NAME
 
     # --- Groq (speech-to-text + chat) ---
     groq_api_key: str = field(default="", repr=False)
@@ -234,6 +242,14 @@ class Settings:
         # from competing with live SIP calls for the same rate limit and fall back to the main ones.
         groq_email_api_key = _env(env, "GROQ_EMAIL_API_KEY") or groq_api_key
         groq_email_model = _env(env, "GROQ_EMAIL_MODEL") or groq_chat_model
+        user_sip_uri = _normalize_sip_uri(_env(env, "USER_SIP_URI"), domain)
+        # Proactive calls ring TARGET_SIP_URI when set; otherwise they ring the owner's own
+        # USER_SIP_URI, which keeps reminders working without a hardcoded personal default.
+        target_sip_uri = (
+            _normalize_sip_uri(_env(env, "TARGET_SIP_URI"), domain)
+            or user_sip_uri
+            or DEFAULT_TARGET_SIP_URI
+        )
         data_dir = Path(_env(env, "DATA_DIR", "./data") or "./data")
         # The watcher state defaults next to memory.db; EMAIL_STATE_PATH overrides the exact file.
         email_state_path = (
@@ -246,11 +262,9 @@ class Settings:
             sip_domain=domain,
             sip_username=_env(env, "SIP_USERNAME"),
             sip_password=env.get("SIP_PASSWORD", ""),
-            user_sip_uri=_normalize_sip_uri(_env(env, "USER_SIP_URI"), domain),
-            target_sip_uri=(
-                _normalize_sip_uri(_env(env, "TARGET_SIP_URI", DEFAULT_TARGET_SIP_URI), domain)
-                or DEFAULT_TARGET_SIP_URI
-            ),
+            user_sip_uri=user_sip_uri,
+            target_sip_uri=target_sip_uri,
+            owner_name=" ".join(_env(env, "OWNER_NAME").split()) or DEFAULT_OWNER_NAME,
             sip_transport=transport,
             sip_port=_number(env, "SIP_PORT", 0, int, 0, 65535),
             sip_tls_ca_file=_env(env, "SIP_TLS_CA_FILE", "/etc/ssl/certs/ca-certificates.crt"),

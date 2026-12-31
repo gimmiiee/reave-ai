@@ -30,8 +30,21 @@ GEOCODE_URL = "https://geocoding-api.open-meteo.com/v1/search"
 ISLAMABAD_LAT = 33.6844
 ISLAMABAD_LON = 73.0479
 
-# Bias Whisper towards the caller's and assistant's names so "Ghilman" is not misheard.
-WHISPER_PROMPT = "Caller name is Ghilman (pronounced Ghilmaan). Assistant name is JARVIS."
+DEFAULT_OWNER_NAME = "Owner"
+
+
+def _normalize_owner_name(owner_name: str | None) -> str:
+    """Collapse whitespace and fall back to "Owner" when OWNER_NAME is blank."""
+    return " ".join(str(owner_name or "").split()) or DEFAULT_OWNER_NAME
+
+
+def whisper_prompt_for(owner_name: str = DEFAULT_OWNER_NAME) -> str:
+    """Bias Whisper towards the caller's and assistant's names."""
+    return f"Caller name is {_normalize_owner_name(owner_name)}. Assistant name is JARVIS."
+
+
+# Default prompt when OWNER_NAME is unset; JarvisBrain builds its own from self.owner_name.
+WHISPER_PROMPT = whisper_prompt_for()
 MAX_REPLY_CHARS = 700
 MAX_TOOL_ROUNDS = 3  # function-tool rounds per turn; one final round without function tools follows
 MAX_REMINDER_OPENER_CHARS = 240
@@ -105,7 +118,7 @@ PC_KEY_COMBOS = frozenset({
     "shift+tab",
 })
 
-SYSTEM_PROMPT = """You are JARVIS, the personal assistant of the person you are speaking with on a live telephone call. You are modelled on Tony Stark's JARVIS: calm, crisp, quietly witty and unfailingly capable, with a polished British butler's manner.
+SYSTEM_PROMPT_TEMPLATE = """You are JARVIS, the personal assistant of the person you are speaking with on a live telephone call. You are modelled on Tony Stark's JARVIS: calm, crisp, quietly witty and unfailingly capable, with a polished British butler's manner.
 
 HOW YOU SPEAK
 - This is a real-time phone call and everything you write is read aloud by a text-to-speech voice, so write for the ear: plain spoken prose only.
@@ -120,9 +133,9 @@ HOW YOU SPEAK
 - Never read out web addresses or long technical strings unless the caller asks for them.
 
 CALLER AND NAMES
-- The caller's name is Ghilman: it is spelled G-h-i-l-m-a-n. Speech recognition may garble it into things like "Rilman" or "Vilma"; always treat those as your caller's name, Ghilman. Use the name only in stored facts about the caller, never as a way of addressing him.
-- When the caller asks you to spell their name, spell it letter by letter as "G-H-I-L-M-A-N". Never spell it letter by letter otherwise.
-- Always address the caller as "sir". Never say "Ghilman", "Ghilmaan" or any other version of his name out loud, even if he says it himself or asks you to use it; stick to "sir".
+- The caller's name is {owner_name}. Speech recognition may garble it; always treat a garbled version as your caller's name. Use the name only in stored facts about the caller, never as a way of addressing him.
+- When the caller asks you to spell their name, spell it letter by letter, one letter at a time. Never spell it letter by letter otherwise.
+- Always address the caller as "sir". Never say {owner_name} or any other version of his name out loud, even if he says it himself or asks you to use it; stick to "sir".
 - Whenever the caller corrects, updates or changes a previously remembered fact (for example their name), ALWAYS call forget_fact on the old value and remember_fact with the new value before you reply.
 - Whenever you call a tool to update memory, confirm briefly in one short sentence, for example "Noted, sir; I shall remember that."
 
@@ -173,6 +186,15 @@ TOOLS - USE THEM WHENEVER THEY APPLY
 GENERAL BEHAVIOUR
 - Answer general questions directly and accurately. For anything time-sensitive that you are unsure about, say what you do not know rather than inventing specifics.
 - The caller may hang up at any time; there is no need to say goodbye until they do. When the caller says goodbye, say a brief time-aware farewell for Pakistan (Asia/Karachi): "Goodbye, sir. Have a good morning." from 5 AM to noon, "Goodbye, sir. Have a good afternoon." from noon to 5 PM, "Goodbye, sir. Good evening." from 5 PM to 9 PM, and "Goodbye, sir. Good night." from 9 PM to 5 AM."""
+
+# Default prompt when OWNER_NAME is unset; JarvisBrain renders its own from self.owner_name.
+SYSTEM_PROMPT = SYSTEM_PROMPT_TEMPLATE.replace("{owner_name}", DEFAULT_OWNER_NAME)
+
+
+def system_prompt_for(owner_name: str = DEFAULT_OWNER_NAME) -> str:
+    """Render the system prompt with the configured owner name."""
+    return SYSTEM_PROMPT_TEMPLATE.replace("{owner_name}", _normalize_owner_name(owner_name))
+
 
 TOOL_SCHEMAS = [
     {
@@ -536,6 +558,7 @@ class JarvisBrain:
         chat_model: str,
         stt_model: str,
         stt_language: str = "en",
+        owner_name: str = DEFAULT_OWNER_NAME,
         fallback_models: list[str] | tuple[str, ...] | None = None,
         pc_bridge_url: str = "",
         pc_bridge_token: str = "",
@@ -556,6 +579,10 @@ class JarvisBrain:
         self.fallback_models = self.model_chain[1:]
         self.stt_model = stt_model
         self.stt_language = stt_language
+        # OWNER_NAME is optional: blank or unset falls back to "Owner".
+        self.owner_name = _normalize_owner_name(owner_name)
+        self._whisper_prompt = whisper_prompt_for(self.owner_name)
+        self._system_prompt = system_prompt_for(self.owner_name)
         self._pc_bridge_url = pc_bridge_url
         # pc_bridge_key is accepted as an older keyword alias for pc_bridge_token.
         self._pc_bridge_token = pc_bridge_token or pc_bridge_key
@@ -584,7 +611,7 @@ class JarvisBrain:
             "model": self.stt_model,
             "response_format": "json",
             "temperature": "0",
-            "prompt": WHISPER_PROMPT,
+            "prompt": self._whisper_prompt,
         }
         if self.stt_language:
             data["language"] = self.stt_language
@@ -822,7 +849,7 @@ class JarvisBrain:
         resolve "in 5 minutes" or "tonight at 10" without spending an extra tool round on
         get_current_time (each round is another Groq request and more rate-limit pressure).
         """
-        parts = [SYSTEM_PROMPT]
+        parts = [self._system_prompt]
         memories = (memory_context or "").strip()
         if memories:
             parts.append(memories)

@@ -78,7 +78,7 @@ async def test_tick_marks_done_and_places_call_with_llm_written_opener(tmp_path)
     assert await scheduler.tick() == "take your medicine"
     # The spoken line is the LLM opener; the original reminder text rides along for the call's history note.
     assert sip.calls == [(
-        "sip:ghilman@sip.linphone.org",
+        "sip:owner@sip.linphone.org",
         "Hey Ghilmaan, just a quick nudge about your medicine.",
         "take your medicine",
     )]
@@ -155,7 +155,7 @@ async def test_llm_failure_or_blank_opener_falls_back_but_still_calls(tmp_path):
 
     assert await scheduler.tick() == "take your medicine"
     assert sip.calls == [(
-        "sip:ghilman@sip.linphone.org",
+        "sip:owner@sip.linphone.org",
         "Just a quick nudge, sir: take your medicine.",
         "take your medicine",
     )]
@@ -167,7 +167,7 @@ async def test_llm_failure_or_blank_opener_falls_back_but_still_calls(tmp_path):
         scheduler._brain = FakeOpenerBrain(opener=blank)
         assert await scheduler.tick() == "call the dentist"
         assert sip.calls[-1] == (
-            "sip:ghilman@sip.linphone.org",
+            "sip:owner@sip.linphone.org",
             "Just a quick nudge, sir: call the dentist.",
             "call the dentist",
         )

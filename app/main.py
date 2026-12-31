@@ -59,6 +59,7 @@ async def run(settings: Settings) -> None:
         fallback_models=settings.groq_fallback_models,
         stt_model=settings.groq_stt_model,
         stt_language=settings.stt_language,
+        owner_name=settings.owner_name,
         gemini_api_key=settings.gemini_api_key,
         gemini_base_url=settings.gemini_base_url,
         pc_bridge_url=settings.pc_bridge_url,

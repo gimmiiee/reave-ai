@@ -875,7 +875,7 @@ async def test_tick_announces_important_email_with_llm_opener_and_pins_context(m
     }]
     assert len(sip.calls) == 1
     call = sip.calls[0]
-    assert call["uri"] == "sip:ghilman@sip.linphone.org"
+    assert call["uri"] == "sip:owner@sip.linphone.org"
     assert call["message"] == opener
     assert call["reminder"] == ""
     assert call["email_context"] == {
@@ -1396,14 +1396,14 @@ async def test_watcher_skips_google_data_sharing_notice_but_alerts_on_security_a
 # --------------------------------------------------------------------------- system prompt mailbox list
 def test_format_mailboxes_for_prompt_lists_names_and_addresses_but_never_passwords():
     accounts = [
-        make_account("Gmail", user="ghilman.personal@gmail.com", password="gmail-secret-pw"),
+        make_account("Gmail", user="owner@example.com", password="gmail-secret-pw"),
         make_account("Support", user="support@reave.example", password="support-secret-pw"),
         make_account("Ghilman (GLIMAY)", user="ghilman@reave.example", password="glimay-secret-pw"),
     ]
     text = format_mailboxes_for_prompt(accounts)
     assert text.startswith(
         "CONFIGURED MAILBOXES\n"
-        "- Gmail: ghilman.personal@gmail.com\n"
+        "- Gmail: owner@example.com\n"
         "- Support: support@reave.example\n"
         "- Ghilman (GLIMAY): ghilman@reave.example\n"
     )

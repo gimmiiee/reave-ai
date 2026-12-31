@@ -26,6 +26,8 @@ from app.brain import (
     clean_reply,
     normalize_pc_command,
     reminder_fallback_opener,
+    system_prompt_for,
+    whisper_prompt_for,
 )
 from app.email_watcher import email_fallback_opener
 from conftest import silence_pcm
@@ -170,10 +172,38 @@ async def test_transcribe_uploads_wav_to_groq():
     assert seen["content_type"].startswith("multipart/form-data")
     assert b"whisper-large-v3-turbo" in seen["body"]
     assert b"RIFF" in seen["body"]
-    # The name hint is sent as the multipart "prompt" field so Whisper stops mangling "Ghilman".
+    # The name hint is sent as the multipart "prompt" field; OWNER_NAME customises it.
     assert b'name="prompt"' in seen["body"]
-    assert b"Caller name is Ghilman (pronounced Ghilmaan). Assistant name is JARVIS." in seen["body"]
-    assert WHISPER_PROMPT == "Caller name is Ghilman (pronounced Ghilmaan). Assistant name is JARVIS."
+    assert b"Caller name is Owner. Assistant name is JARVIS." in seen["body"]
+    assert WHISPER_PROMPT == "Caller name is Owner. Assistant name is JARVIS."
+    assert whisper_prompt_for() == WHISPER_PROMPT
+
+
+async def test_owner_name_customizes_whisper_hint_and_system_prompt():
+    seen = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/audio/transcriptions"):
+            seen["body"] = request.content
+            return httpx.Response(200, json={"text": "hello"})
+        seen["system"] = json.loads(request.content)["messages"][0]["content"]
+        return chat_response("At your service, sir.")
+
+    brain = make_brain(handler, owner_name="  Ada   Lovelace ")
+    assert brain.owner_name == "Ada Lovelace"
+    await brain.transcribe(silence_pcm(0.1))
+    assert b"Caller name is Ada Lovelace. Assistant name is JARVIS." in seen["body"]
+
+    await brain.reply([], "hello")
+    assert seen["system"].startswith(system_prompt_for("Ada Lovelace"))
+    assert "The caller's name is Ada Lovelace." in seen["system"]
+    assert "Never say Ada Lovelace or any other version" in seen["system"]
+    assert "The caller's name is Owner." not in seen["system"]
+
+    # A blank OWNER_NAME falls back to the generic "Owner" persona.
+    assert make_brain(handler, owner_name="   ").owner_name == "Owner"
+    assert system_prompt_for("") == SYSTEM_PROMPT
+    assert whisper_prompt_for("") == WHISPER_PROMPT
 
 
 async def test_transcribe_error_maps_to_brain_error():
@@ -1811,20 +1841,20 @@ async def test_compose_reminder_opener_keeps_the_line_short():
 
 def test_system_prompt_has_caller_name_and_memory_update_rules():
     prompt = " ".join(SYSTEM_PROMPT.split())
-    # Spelling for when the caller explicitly asks; speech always addresses the caller as "sir".
-    assert "spelled G-h-i-l-m-a-n" in prompt
-    assert 'spell it letter by letter as "G-H-I-L-M-A-N"' in prompt
+    # OWNER_NAME is optional; the default persona is generic and speech always uses "sir".
+    assert "The caller's name is Owner." in prompt
+    assert "Speech recognition may garble it" in prompt
+    assert "spell it letter by letter, one letter at a time" in prompt
     assert "Never spell it letter by letter otherwise" in prompt
-    assert "Rilman" in prompt and "Vilma" in prompt  # garbled STT variants map to Ghilman
     assert 'Always address the caller as "sir", never by his name' in prompt
-    assert 'Always address the caller as "sir". Never say "Ghilman", "Ghilmaan" or any other version of his name out loud' in prompt
+    assert 'Always address the caller as "sir". Never say Owner or any other version of his name out loud' in prompt
     assert "stick to \"sir\"" in prompt
     assert "never as a way of addressing him" in prompt
-    # Nothing in the prompt tells JARVIS to say the name out loud any more; the only mention is the ban.
-    assert 'write it phonetically as "Ghilmaan"' not in prompt
-    assert 'Noted, Ghilmaan' not in prompt
-    assert prompt.count("Ghilmaan") == 1  # only inside "Never say \"Ghilman\", \"Ghilmaan\" ... out loud"
     assert 'for example "Noted, sir; I shall remember that."' in prompt
+    # A custom OWNER_NAME is rendered in both name lines.
+    custom = " ".join(system_prompt_for("Ada Lovelace").split())
+    assert "The caller's name is Ada Lovelace." in custom
+    assert "Never say Ada Lovelace or any other version of his name out loud" in custom
     # Correcting a remembered fact: forget the old value, remember the new one, then confirm briefly.
     assert (
         "ALWAYS call forget_fact on the old value and remember_fact with the new value before you reply"
@@ -2065,7 +2095,7 @@ async def test_system_prompt_lists_configured_mailboxes_without_passwords(monkey
         return chat_response("Very well, sir.")
 
     monkeypatch.setenv("EMAIL_ACCOUNTS_JSON", json.dumps([
-        {"name": "Gmail", "imap_host": "imap.gmail.com", "user": "ghilman@gmail.com", "pass": "gmail-app-password"},
+        {"name": "Gmail", "imap_host": "imap.gmail.com", "user": "owner@example.com", "pass": "gmail-app-password"},
         {"name": "Support", "imap_host": "imap.support.example", "user": "support@reave.example", "pass": "support-app-password"},
         {"name": "Ghilman (GLIMAY)", "imap_host": "imap.glimay.example", "user": "ghilman@glimay.example", "pass": "glimay-app-password"},
     ]))
@@ -2080,7 +2110,7 @@ async def test_system_prompt_lists_configured_mailboxes_without_passwords(monkey
     # The mailbox list comes after any call note and before the current date and time.
     assert system.index("\n\nCALL NOTE") < block < system.index("\n\nCURRENT DATE AND TIME\n")
     for line in (
-        "- Gmail: ghilman@gmail.com",
+        "- Gmail: owner@example.com",
         "- Support: support@reave.example",
         "- Ghilman (GLIMAY): ghilman@glimay.example",
     ):

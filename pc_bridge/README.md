@@ -139,5 +139,5 @@ setx PC_BRIDGE_TOKEN "paste-your-token-here"
 
 Open **Task Scheduler → Create Task**: trigger **At log on**, action **Start a program** with
 `python.exe` (find it with `where.exe python`), arguments `server.py`, and **Start in**
-`D:\JARVIS\sip-agent\pc_bridge`. Tick "Run only when user is logged on". `setx` stores the token in
+`C:\path\to\sip-agent\pc_bridge`. Tick "Run only when user is logged on". `setx` stores the token in
 your user environment; open a new terminal (or sign out and back in) before testing.

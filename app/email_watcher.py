@@ -1195,7 +1195,11 @@ class EmailWatcher:
                 opener = ""
         opener = " ".join(str(opener or "").split()) or email_fallback_opener(mailbox, sender, summary)
 
-        target = str(getattr(self._settings, "target_sip_uri", "") or DEFAULT_TARGET_SIP_URI)
+        target = str(
+            getattr(self._settings, "target_sip_uri", "")
+            or getattr(self._settings, "user_sip_uri", "")
+            or DEFAULT_TARGET_SIP_URI
+        )
         try:
             self._sip.place_call(target, opener, email_context=record)
         except Exception as exc:

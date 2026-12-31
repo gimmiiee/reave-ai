@@ -35,7 +35,21 @@ logger = logging.getLogger("jarvis.instagram")
 
 GRAPH_API_VERSION = "v27.0"
 GRAPH_API_BASE = "https://graph.facebook.com"
-SEND_MESSAGES_URL = f"{GRAPH_API_BASE}/{GRAPH_API_VERSION}/17841432710248455/messages"
+# Default Graph API endpoint. Set IG_ACCOUNT_ID to use the account-specific URL instead; see
+# send_messages_url().
+SEND_MESSAGES_URL = f"{GRAPH_API_BASE}/{GRAPH_API_VERSION}/me/messages"
+
+
+def send_messages_url(account_id: str | None = None) -> str:
+    """Return the Graph API /messages URL for sending DMs and sender actions.
+
+    IG_ACCOUNT_ID is read at call time when account_id is not given. A non-blank value targets
+    that Instagram professional account; otherwise the token-resolved /me/messages endpoint is
+    used. Tokens scoped to an account-specific URL should set IG_ACCOUNT_ID.
+    """
+    raw = os.getenv("IG_ACCOUNT_ID", "") if account_id is None else account_id
+    target = " ".join(str(raw or "").split()) or "me"
+    return f"{GRAPH_API_BASE}/{GRAPH_API_VERSION}/{target}/messages"
 
 GROQ_CHAT_COMPLETIONS_URL = "https://api.groq.com/openai/v1/chat/completions"
 DEFAULT_GUEST_MODELS = ("openai/gpt-oss-120b", "openai/gpt-oss-20b")
@@ -557,9 +571,10 @@ class InstagramWebhook:
         """Send an Instagram sender action ("mark_seen", "typing_on" or "typing_off"). Never raises.
 
         The body is {"recipient": {"id": recipient_id}, "sender_action": action} posted to the
-        same Graph API /messages endpoint that send_message() uses (this account's token is
-        scoped to the v27.0 account-ID URL, not /me/messages). Any HTTP, Graph or network error
-        is swallowed and logged at DEBUG so a failed indicator can never crash or delay a reply.
+        same Graph API /messages endpoint that send_message() uses: /v27.0/me/messages by
+        default, or /v27.0/{IG_ACCOUNT_ID}/messages when IG_ACCOUNT_ID is set. Any HTTP, Graph
+        or network error is swallowed and logged at DEBUG so a failed indicator can never crash
+        or delay a reply.
         Returns True only when the Graph API accepted the action.
         """
         action_name = str(action or "").strip().lower()
@@ -576,13 +591,14 @@ class InstagramWebhook:
             "Accept": "application/json",
         }
         body = {"recipient": {"id": recipient_id}, "sender_action": action_name}
+        url = send_messages_url()
         try:
             if self._http is not None:
-                response = await self._http.post(SEND_MESSAGES_URL, headers=headers, json=body)
+                response = await self._http.post(url, headers=headers, json=body)
             else:
                 timeout = httpx.Timeout(SEND_TIMEOUT_SECONDS, connect=10.0)
                 async with httpx.AsyncClient(timeout=timeout) as client:
-                    response = await client.post(SEND_MESSAGES_URL, headers=headers, json=body)
+                    response = await client.post(url, headers=headers, json=body)
         except Exception as exc:
             logger.debug(
                 "Instagram sender action %s to %s failed (%s): %s", action_name, recipient_id, exc.__class__.__name__, exc
@@ -686,7 +702,7 @@ class InstagramWebhook:
             del history[:-limit]
 
     async def send_message(self, recipient_id: str, text: str) -> bool:
-        """Send one DM reply via POST /v27.0/17841432710248455/messages. Never raises."""
+        """Send one DM reply via POST /v27.0/me/messages (or /v27.0/{IG_ACCOUNT_ID}/messages). Never raises."""
         token = self.access_token
         body_text = outgoing_text(text)
         if not token or not body_text or not recipient_id:
@@ -697,13 +713,14 @@ class InstagramWebhook:
             "Accept": "application/json",
         }
         body = {"recipient": {"id": recipient_id}, "message": {"text": body_text}}
+        url = send_messages_url()
         try:
             if self._http is not None:
-                response = await self._http.post(SEND_MESSAGES_URL, headers=headers, json=body)
+                response = await self._http.post(url, headers=headers, json=body)
             else:
                 timeout = httpx.Timeout(SEND_TIMEOUT_SECONDS, connect=10.0)
                 async with httpx.AsyncClient(timeout=timeout) as client:
-                    response = await client.post(SEND_MESSAGES_URL, headers=headers, json=body)
+                    response = await client.post(url, headers=headers, json=body)
         except Exception as exc:
             logger.warning(
                 "Instagram reply to %s failed (%s): %s", recipient_id, exc.__class__.__name__, exc

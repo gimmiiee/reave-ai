@@ -32,6 +32,7 @@ from app.instagram import (
     guest_reply_text,
     outgoing_text,
     parse_direct_messages,
+    send_messages_url,
     split_lead_tag,
     verify_signature,
 )
@@ -47,6 +48,12 @@ OTHER_SENDER = "17841400000000099"
 ACCOUNT_ID = "17841400000000000"
 BRIDGE_URL = "https://laptop.test/action"
 VERIFY_URL = "/webhook/instagram"
+
+
+@pytest.fixture(autouse=True)
+def _clear_optional_instagram_env(monkeypatch):
+    """Keep URL expectations independent of any IG_ACCOUNT_ID set in the developer's shell."""
+    monkeypatch.delenv("IG_ACCOUNT_ID", raising=False)
 
 
 # --------------------------------------------------------------------------- fakes and helpers
@@ -98,7 +105,14 @@ class FakeSip:
 
 def make_client(*, brain=None, graph=None, sip=None, **overrides):
     """Build (TestClient, app). Instagram is configured unless an override blanks a token (None)."""
-    options = {"TRIGGER_SECRET": SECRET, "IG_ACCESS_TOKEN": IG_TOKEN, "IG_VERIFY_TOKEN": VERIFY_TOKEN}
+    options = {
+        "TRIGGER_SECRET": SECRET,
+        "IG_ACCESS_TOKEN": IG_TOKEN,
+        "IG_VERIFY_TOKEN": VERIFY_TOKEN,
+        # Webhook tests exercise owner mode by default; pass IG_ALLOWED_SENDER_ID=None or ""
+        # to leave the allowlist blank (guest/ignored behaviour).
+        "IG_ALLOWED_SENDER_ID": SENDER,
+    }
     options.update(overrides)
     options = {key: value for key, value in options.items() if value is not None}
     settings = make_settings(**options)
@@ -401,10 +415,45 @@ def test_post_dm_replies_through_the_brain_and_the_graph_api():
     assert brain.calls == [([], "hello JARVIS")]
     assert len(graph.calls) == 1
     sent = graph.calls[0]
-    assert sent["url"] == "https://graph.facebook.com/v25.0/me/messages" == SEND_MESSAGES_URL
+    assert sent["url"] == "https://graph.facebook.com/v27.0/me/messages" == SEND_MESSAGES_URL
     assert sent["headers"]["Authorization"] == f"Bearer {IG_TOKEN}"
     assert sent["headers"]["Content-Type"] == "application/json"
     assert sent["json"] == {"recipient": {"id": SENDER}, "message": {"text": "Good evening, sir. How may I help?"}}
+
+
+def test_send_url_uses_ig_account_id_env_and_falls_back_to_me(monkeypatch):
+    monkeypatch.delenv("IG_ACCOUNT_ID", raising=False)
+    base = "https://graph.facebook.com/v27.0"
+    assert SEND_MESSAGES_URL == f"{base}/me/messages"
+    assert send_messages_url() == f"{base}/me/messages"
+    assert send_messages_url("") == f"{base}/me/messages"
+    assert send_messages_url("   ") == f"{base}/me/messages"
+
+    # IG_ACCOUNT_ID is read at send time and whitespace around it is ignored.
+    monkeypatch.setenv("IG_ACCOUNT_ID", f"  {ACCOUNT_ID}  ")
+    assert send_messages_url() == f"{base}/{ACCOUNT_ID}/messages"
+    assert send_messages_url("") == f"{base}/me/messages"
+
+    # Blank values fall back to /me/messages.
+    for blank in ("", "   "):
+        monkeypatch.setenv("IG_ACCOUNT_ID", blank)
+        assert send_messages_url() == f"{base}/me/messages"
+
+
+def test_ig_account_id_targets_both_dm_replies_and_sender_actions(monkeypatch):
+    monkeypatch.setenv("IG_ACCOUNT_ID", ACCOUNT_ID)
+    expected = f"https://graph.facebook.com/v27.0/{ACCOUNT_ID}/messages"
+    graph = FakeGraph()
+    client, _ = make_client(brain=FakeBrain(["At your service, sir."]), graph=graph)
+
+    post_dm(client, dm_payload(dm_event(SENDER, "hello", mid="mid.account")))
+    assert graph.calls[-1]["url"] == expected
+
+    webhook = InstagramWebhook(
+        settings=make_settings(IG_ACCESS_TOKEN=IG_TOKEN, IG_VERIFY_TOKEN=VERIFY_TOKEN), http_client=graph
+    )
+    assert asyncio.run(webhook._send_sender_action(OTHER_SENDER, "mark_seen")) is True
+    assert graph.calls[-1]["url"] == expected
 
 
 def test_post_enforces_ig_allowed_sender_id():
@@ -413,7 +462,9 @@ def test_post_enforces_ig_allowed_sender_id():
 
     stranger = post_dm(client, dm_payload(dm_event(OTHER_SENDER, "open chrome on the laptop", mid="mid.stranger")))
     assert stranger.status_code == 200
-    assert stranger.json()["status"] == "ignored"
+    # The webhook accepts every sender so guest mode can be offered; with no IG_GUEST_API_KEY the
+    # background task quietly ignores the non-owner DM without touching the brain or Graph API.
+    assert stranger.json()["status"] == "accepted" and stranger.json()["messages"] == 1
     assert brain.calls == [] and graph.calls == []
 
     owner = post_dm(client, dm_payload(dm_event(SENDER, "open chrome on the laptop", mid="mid.owner")))
@@ -425,7 +476,10 @@ def test_post_enforces_ig_allowed_sender_id():
 
 def test_post_keeps_a_short_per_sender_history_of_the_last_six_turns():
     brain, graph = FakeBrain(), FakeGraph()
-    client, _ = make_client(brain=brain, graph=graph)
+    # Both senders are owners so the second sender exercises per-sender history isolation.
+    client, app = make_client(
+        brain=brain, graph=graph, IG_ALLOWED_SENDER_ID=f"{SENDER},{OTHER_SENDER}"
+    )
 
     total = MAX_HISTORY_TURNS + 3  # 9 turns: the oldest 3 must be dropped by the end
     for index in range(total):
@@ -672,7 +726,7 @@ async def test_webhook_shares_the_real_brain_with_pc_bridge_and_groq_fallback():
     assert len(seen["tool_results"]) == 1 and seen["tool_results"][0]["ok"] is True
     # The reply went back to Instagram with the system-user token.
     assert len(seen["graph"]) == 1
-    assert seen["graph"][0]["path"] == "/v25.0/me/messages"
+    assert seen["graph"][0]["path"] == "/v27.0/me/messages"
     assert seen["graph"][0]["authorization"] == f"Bearer {IG_TOKEN}"
     assert seen["graph"][0]["body"] == {
         "recipient": {"id": SENDER},

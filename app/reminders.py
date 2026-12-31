@@ -136,10 +136,14 @@ class ReminderScheduler:
             opener = reminder_fallback_opener(message)
         opener = " ".join(str(opener or "").split()) or reminder_fallback_opener(message)
 
-        target = str(getattr(self._settings, "target_sip_uri", "") or DEFAULT_TARGET_SIP_URI)
+        target = str(
+            getattr(self._settings, "target_sip_uri", "")
+            or getattr(self._settings, "user_sip_uri", "")
+            or DEFAULT_TARGET_SIP_URI
+        )
         try:
             # The opener is what gets spoken; the original reminder text rides along so the call's
-            # conversation history can state exactly what JARVIS is reminding Ghilmaan about.
+            # conversation history can state exactly what JARVIS is reminding the caller about.
             self._sip.place_call(target, opener, reminder=message)
         except Exception as exc:
             logger.warning(
