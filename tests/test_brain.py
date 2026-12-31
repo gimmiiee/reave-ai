@@ -16,8 +16,10 @@ from app.brain import (
     MAX_EMAIL_OPENER_CHARS,
     MAX_REMINDER_OPENER_CHARS,
     MAX_TOOL_ROUNDS,
+    PC_ACTIONS,
     REMINDER_CALL_INSTRUCTION,
     SYSTEM_PROMPT,
+    TOOL_SCHEMAS,
     WHISPER_PROMPT,
     JarvisBrain,
     build_model_chain,
@@ -844,7 +846,18 @@ async def test_pc_command_bridge_failures():
 
     brain = make_brain(timeout, pc_bridge_url=BRIDGE_URL, pc_bridge_token="k")
     result = await brain.run_tool("pc_command", {"action": "open_app", "target": "notepad"})
-    assert result["ok"] is False and result["configuration_required"] is True
+    # The bridge URL and token are configured, so a timeout must NOT claim they are missing.
+    assert result["ok"] is False and result["configuration_required"] is False
+    assert "in time" in result["error"] and "timed out" in result["error"]
+    assert "isn't linked" not in result["error"] and "Add its URL and token" not in result["error"]
+
+    def offline(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("offline", request=request)
+
+    brain = make_brain(offline, pc_bridge_url=BRIDGE_URL, pc_bridge_token="k")
+    result = await brain.run_tool("pc_command", {"action": "open_url", "target": "https://chat.openai.com"})
+    assert result["ok"] is False and result["configuration_required"] is False
+    assert "ConnectError" in result["error"] and "isn't linked" not in result["error"]
 
     def server_error(request: httpx.Request) -> httpx.Response:
         return httpx.Response(500, json={"message": "kaboom"})
@@ -855,6 +868,103 @@ async def test_pc_command_bridge_failures():
     assert result.get("configuration_required") is not True
     assert result["bridge_status"] == 500
     assert "kaboom" in result["error"]
+
+
+async def test_pc_command_timeout_or_command_error_is_reported_with_the_real_reason():
+    # A tunnel/bridge that answers 400 with a reason (for example close_tab found no such tab)
+    # must surface that reason as ok=False, never as missing bridge configuration.
+    def tab_missing(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            400,
+            json={
+                "ok": False,
+                "error": 'No open Chrome tab matches "xyz", so I did not press Ctrl+W. Visible tabs: Inbox, Calendar.',
+                "message": 'No open Chrome tab matches "xyz", so I did not press Ctrl+W. Visible tabs: Inbox, Calendar.',
+            },
+        )
+
+    brain = make_brain(tab_missing, pc_bridge_url=BRIDGE_URL, pc_bridge_token="k")
+    result = await brain.run_tool("pc_command", {"action": "close_tab", "target": "xyz"})
+    assert result["ok"] is False
+    assert result.get("configuration_required") is not True
+    assert result["bridge_status"] == 400
+    assert "did not press Ctrl+W" in result["error"]
+    assert "Inbox, Calendar" in result["error"]
+    assert "isn't linked" not in result["error"]
+
+    # A 200 response whose JSON says ok=false is also treated as a failure with its reason.
+    def ok_false(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"ok": False, "error": "Chrome is not running, so no tab was closed."})
+
+    brain = make_brain(ok_false, pc_bridge_url=BRIDGE_URL, pc_bridge_token="k")
+    result = await brain.run_tool("pc_command", {"action": "close_tab", "target": "chatgpt"})
+    assert result["ok"] is False and result.get("configuration_required") is not True
+    assert result["error"] == "Chrome is not running, so no tab was closed."
+    assert result["command"]["action"] == "close_tab"
+
+    # The only message that may tell the caller the bridge is not linked is the unconfigured case.
+    unconfigured = make_brain(lambda request: chat_response("x"), pc_bridge_url="", pc_bridge_token="")
+    result = await unconfigured.run_tool("pc_command", {"action": "open_url", "target": "https://chat.openai.com"})
+    assert result["ok"] is False and result["configuration_required"] is True
+    assert "isn't linked yet" in result["error"]
+
+
+async def test_pc_command_close_tab_success_keeps_the_exact_closed_title():
+    seen = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["body"] = json.loads(request.content)
+        return httpx.Response(200, json={
+            "ok": True, "action": "close_tab",
+            "message": 'Closed the tab "ChatGPT - Google Chrome".',
+            "tab": "ChatGPT - Google Chrome", "method": "close_button",
+        })
+
+    brain = make_brain(handler, pc_bridge_url=BRIDGE_URL, pc_bridge_token="k")
+    result = await brain.run_tool("pc_command", {"action": "close_tab", "target": "  chatgpt "})
+    assert seen["body"] == {"action": "close_tab", "target": "chatgpt", "text": ""}
+    assert result["ok"] is True
+    assert result["message"] == 'Closed the tab "ChatGPT - Google Chrome".'
+    assert result["closed_tab"] == "ChatGPT - Google Chrome"
+
+
+def test_pc_command_normalizes_close_tab_hibernate_and_sleep():
+    assert normalize_pc_command({"action": "close_tab", "target": "  ChatGPT  tab ", "text": "x"}) == (
+        {"action": "close_tab", "target": "ChatGPT tab", "text": ""}, None,
+    )
+    for bad in ("", "   ", "a" * 201, "tab\x00name"):
+        command, problem = normalize_pc_command({"action": "close_tab", "target": bad})
+        assert problem is not None and command["target"] == "", bad
+    # hibernate and sleep take no arguments, like lock and system_status.
+    for action in ("hibernate", "sleep"):
+        assert normalize_pc_command({"action": action}) == ({"action": action, "target": "", "text": ""}, None)
+        assert normalize_pc_command({"action": action.upper(), "target": "stray", "text": "stray"}) == (
+            {"action": action, "target": "", "text": ""}, None,
+        )
+    assert {"close_tab", "hibernate", "sleep"} <= set(PC_ACTIONS)
+
+
+def test_pc_command_schema_and_prompt_document_close_tab_hibernate_sleep_and_forbid_blind_ctrl_w():
+    schema = next(tool["function"] for tool in TOOL_SCHEMAS if tool["function"]["name"] == "pc_command")
+    actions = schema["parameters"]["properties"]["action"]["enum"]
+    assert {"close_tab", "hibernate", "sleep"} <= set(actions)
+    assert "close_tab" in schema["description"] and "hibernate" in schema["description"]
+    assert "ctrl+w" in schema["description"]
+    target = schema["parameters"]["properties"]["target"]["description"].lower()
+    assert "close_tab" in target and "tab title" in target and "must never be used for a named tab" in target
+
+    prompt = SYSTEM_PROMPT
+    pc_section = prompt[prompt.index("2. pc_command"):prompt.index("3. get_current_time")]
+    assert '"close_tab"' in pc_section and '"hibernate"' in pc_section and '"sleep"' in pc_section
+    # Never ctrl+w for a named tab; only the current/active tab.
+    assert "NEVER use" in pc_section and '"ctrl+w"' in pc_section
+    assert "current or active tab" in pc_section
+    assert "no tab matched" in pc_section and "visible tabs" in pc_section.lower()
+    assert "cannot close a different tab by name" in pc_section
+    # The "isn't linked yet" example is limited to an actually unconfigured bridge.
+    assert "Only say the bridge is not linked when" in pc_section
+    assert "never claim the bridge isn't linked or isn't configured" in pc_section
+    assert "timeout" in pc_section and "rejected token" in pc_section
 
 
 async def test_pc_command_reads_text_plain_responses():

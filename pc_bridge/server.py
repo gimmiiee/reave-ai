@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """JARVIS Local PC Bridge for Windows.
 
-A small, dependency-free HTTP bridge that lets JARVIS (on your server or through a tunnel)
-open allowlisted apps and web pages, type text, press allowlisted key combinations, control
-media playback, report basic system status and lock the workstation.
+A small HTTP bridge that lets JARVIS (on your server or through a tunnel) open allowlisted
+apps and web pages, type text, press allowlisted key combinations, control media playback,
+close a specific Chrome tab by title, hibernate or sleep the laptop, report basic system status
+and lock the workstation. Only the optional close_tab action needs a third-party package
+(uiautomation); everything else uses the Python standard library.
 
 Security model:
 - Listens on 127.0.0.1 only. Expose it through an HTTPS tunnel (Cloudflare Tunnel, Tailscale
@@ -44,6 +46,14 @@ MAX_BODY_BYTES = 32 * 1024
 MAX_URL_LENGTH = 800
 MAX_TEXT_LENGTH = 3000
 MAX_TARGET_LENGTH = 80
+# close_tab searches for a case-insensitive substring of a Chrome tab title.
+MAX_TAB_TARGET_LENGTH = 200
+MAX_TAB_TITLE_LENGTH = 48
+MAX_CLOSE_TAB_LIST = 8
+MAX_TAB_MESSAGE_LENGTH = 260
+CHROME_WINDOW_CLASS = "Chrome_WidgetWin_1"
+CHROME_TAB_SEARCH_DEPTH = 8
+CHROME_TAB_SEARCH_LIMIT = 600
 
 # POST here to run an action. "/" keeps existing PC_BRIDGE_URL values (for example
 # https://bridge.example.com or https://bridge.example.com/command) working unchanged.
@@ -101,7 +111,10 @@ ALLOWED_KEYS = frozenset({
     "shift+tab",
 })
 
-ACTIONS = ("open_app", "open_url", "type_text", "press_keys", "media", "status", "system_status", "lock")
+ACTIONS = (
+    "open_app", "open_url", "type_text", "press_keys", "media", "close_tab",
+    "status", "system_status", "lock", "hibernate", "sleep",
+)
 ACTION_ALIASES = {"lock_pc": "lock", "lock_workstation": "lock"}
 
 _BEARER_RE = re.compile(r"^Bearer[ \t]+(\S+)[ \t]*$", re.IGNORECASE)
@@ -241,7 +254,19 @@ def normalize_command(payload: Any) -> dict:
             raise BridgeError("Unsupported media command. Use play_pause, next, previous, volume_up, volume_down or mute.")
         return {"action": action, "target": media, "text": ""}
 
-    # status, system_status, lock: no arguments.
+    if action == "close_tab":
+        keyword = " ".join(target.split())
+        if not keyword:
+            raise BridgeError('Tell me which Chrome tab to close, for example "chatgpt".')
+        if len(keyword) > MAX_TAB_TARGET_LENGTH:
+            raise BridgeError(
+                f"That tab name is too long; use a keyword of at most {MAX_TAB_TARGET_LENGTH} characters."
+            )
+        if any(ord(ch) < 32 for ch in keyword):
+            raise BridgeError("That tab name contains characters the bridge cannot search for.")
+        return {"action": action, "target": keyword, "text": ""}
+
+    # status, system_status, lock, hibernate, sleep: no arguments.
     return {"action": action, "target": "", "text": ""}
 
 
@@ -474,6 +499,285 @@ def _lock_workstation() -> None:
         raise BridgeError("Windows refused to lock the workstation.", 500)
 
 
+def _system32_executable(name: str) -> str:
+    """Full path of a fixed Windows system tool such as shutdown.exe, or its PATH name."""
+    root = os.environ.get("SystemRoot", r"C:\Windows")
+    candidate = Path(root) / "System32" / name
+    if candidate.is_file():
+        return str(candidate)
+    return shutil.which(name) or name
+
+
+def _decode_output(raw: Any) -> str:
+    if isinstance(raw, (bytes, bytearray)):
+        for encoding in ("utf-8", "mbcs", "cp1252"):
+            try:
+                return " ".join(bytes(raw).decode(encoding, errors="replace").split())
+            except LookupError:
+                continue
+        return " ".join(bytes(raw).decode("utf-8", errors="replace").split())
+    return " ".join(str(raw or "").split())
+
+
+def _run_shutdown(args: list[str], what: str) -> None:
+    """Run Windows shutdown.exe with fixed arguments (never request data) and no shell."""
+    _require_windows(f"{what} the laptop")
+    command = [_system32_executable("shutdown.exe"), *args]
+    try:
+        completed = subprocess.run(
+            command,
+            shell=False,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=15,
+            check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise BridgeError(f"Windows did not answer the request to {what} the laptop in time.", 500) from exc
+    except OSError as exc:
+        raise BridgeError(f"Windows could not {what} the laptop ({exc.__class__.__name__}).", 500) from exc
+    if completed.returncode != 0:
+        detail = _decode_output(completed.stderr) or _decode_output(completed.stdout)
+        suffix = f": {detail}" if detail else f" (exit code {completed.returncode})."
+        raise BridgeError(f"Windows could not {what} the laptop{suffix}", 500)
+
+
+def _hibernate_pc() -> None:
+    """Hibernate the laptop with the fixed Windows command `shutdown /h` (no shell)."""
+    _run_shutdown(["/h"], "hibernate")
+
+
+def _sleep_pc() -> None:
+    """Put the laptop to sleep (suspend, not hibernate) through the Windows power API."""
+    _require_windows("Sleeping the laptop")
+    import ctypes
+
+    try:
+        set_suspend_state = ctypes.WinDLL("powrprof", use_last_error=True).SetSuspendState
+        set_suspend_state.argtypes = [ctypes.c_ubyte, ctypes.c_ubyte, ctypes.c_ubyte]
+        set_suspend_state.restype = ctypes.c_ubyte
+        # bHibernate=False (sleep), bForce=True, bWakeupEventsDisabled=False.
+        if not set_suspend_state(0, 1, 0):
+            raise BridgeError("Windows refused to put the laptop to sleep.", 500)
+    except BridgeError:
+        raise
+    except Exception as exc:
+        raise BridgeError(f"Windows could not put the laptop to sleep ({exc.__class__.__name__}).", 500) from exc
+
+
+# --------------------------------------------------------------------------- Chrome tabs (UI Automation)
+def _uiautomation() -> Any:
+    """Import uiautomation lazily so only close_tab needs the optional third-party package."""
+    try:
+        import uiautomation as auto  # type: ignore[import-not-found]
+    except Exception as exc:
+        raise BridgeError(
+            "Closing a Chrome tab needs the uiautomation package on the laptop. "
+            "Run pip install -r pc_bridge/requirements.txt and restart the bridge.",
+            500,
+        ) from exc
+    return auto
+
+
+def _control_children(control: Any) -> list[Any]:
+    try:
+        return list(control.GetChildren() or [])
+    except Exception:
+        return []
+
+
+def _control_type(control: Any) -> str:
+    try:
+        return str(control.ControlTypeName or "")
+    except Exception:
+        return ""
+
+
+def _control_name(control: Any) -> str:
+    try:
+        name = control.Name
+    except Exception:
+        return ""
+    return " ".join(str(name or "").split())
+
+
+def _chrome_windows_from(root: Any) -> list[Any]:
+    """Top-level Google Chrome windows as seen by UI Automation (read-only)."""
+    windows: list[Any] = []
+    for child in _control_children(root):
+        try:
+            if str(child.ClassName or "") == CHROME_WINDOW_CLASS:
+                windows.append(child)
+        except Exception:
+            continue
+    return windows
+
+
+def _chrome_tabs(window: Any, *, max_depth: int = CHROME_TAB_SEARCH_DEPTH, limit: int = CHROME_TAB_SEARCH_LIMIT) -> list[Any]:
+    """Return the TabItem controls inside one Chrome window (bounded walk, never clicks)."""
+    tabs: list[Any] = []
+    stack: list[tuple[Any, int]] = [(child, 1) for child in reversed(_control_children(window))]
+    visited = 0
+    while stack and visited < limit:
+        control, depth = stack.pop()
+        visited += 1
+        if _control_type(control) == "TabItemControl":
+            tabs.append(control)
+            continue
+        if depth < max_depth:
+            stack.extend((child, depth + 1) for child in reversed(_control_children(control)))
+    return tabs
+
+
+def find_chrome_tab(
+    target: str,
+    windows: Any,
+    *,
+    max_depth: int = CHROME_TAB_SEARCH_DEPTH,
+    limit: int = CHROME_TAB_SEARCH_LIMIT,
+) -> tuple[Any | None, list[str]]:
+    """Find the first TabItem whose title contains `target` (case-insensitive).
+
+    Returns (matching_tab_or_None, visible_tab_titles). Read-only: nothing is clicked, selected
+    or closed here.
+    """
+    needle = " ".join(str(target or "").split()).casefold()
+    visible: list[str] = []
+    for window in windows:
+        for tab in _chrome_tabs(window, max_depth=max_depth, limit=limit):
+            title = _control_name(tab)
+            if title and title not in visible:
+                visible.append(title)
+            if needle and needle in title.casefold():
+                return tab, visible
+    return None, visible
+
+
+def _short_tab_title(title: Any, limit: int = MAX_TAB_TITLE_LENGTH) -> str:
+    """One-line tab title cut on a word boundary (with an ellipsis) so lists stay readable."""
+    text = " ".join(str(title or "").split())
+    if len(text) <= limit:
+        return text
+    cut = text[: max(1, limit - 3)].rstrip()
+    if " " in cut:
+        cut = cut.rsplit(" ", 1)[0].rstrip()
+    return (cut or text[: max(1, limit - 3)].rstrip()) + "..."
+
+
+def _format_tab_list(titles: Any, *, max_tabs: int = MAX_CLOSE_TAB_LIST, limit: int = MAX_TAB_MESSAGE_LENGTH) -> str:
+    """Join visible tab titles into one short line, capped by count and length."""
+    all_titles = list(titles)
+    shown: list[str] = []
+    for title in all_titles[:max_tabs]:
+        candidate = shown + [_short_tab_title(title)]
+        remaining = len(all_titles) - len(candidate)
+        text = ", ".join(candidate) + (f", and {remaining} more" if remaining > 0 else "")
+        if shown and len(text) > limit:
+            break
+        shown = candidate
+    remaining = len(all_titles) - len(shown)
+    return ", ".join(shown) + (f", and {remaining} more" if remaining > 0 else "")
+
+
+def _tab_not_found_message(target: str, titles: Any) -> str:
+    keyword = _short_tab_title(target, 40)
+    if not list(titles):
+        return (
+            f'No open Chrome tab matches "{keyword}", so I did not press Ctrl+W. '
+            "I could not see any open tabs in Google Chrome."
+        )
+    listing = _format_tab_list(titles)
+    return (
+        f'No open Chrome tab matches "{keyword}", so I did not press Ctrl+W. '
+        f"Visible tabs: {listing}" + ("" if listing.endswith(".") else ".")
+    )
+
+
+def _tab_close_button(tab: Any) -> Any | None:
+    """The tab's own Close button child when Chrome exposes one (TabCloseButton)."""
+    for child in _control_children(tab):
+        if _control_type(child) != "ButtonControl":
+            continue
+        try:
+            class_name = str(child.ClassName or "")
+        except Exception:
+            class_name = ""
+        if class_name == "TabCloseButton" or _control_name(child).lower() in ("close", "close tab"):
+            return child
+    return None
+
+
+def _tab_is_selected(tab: Any) -> bool | None:
+    """Selection state from the SelectionItem pattern, or None when it is unavailable."""
+    try:
+        pattern = tab.GetSelectionItemPattern()
+    except Exception:
+        return None
+    if pattern is None:
+        return None
+    try:
+        value = pattern.IsSelected
+        if callable(value):
+            value = value()
+        return bool(value)
+    except Exception:
+        return None
+
+
+def close_chrome_tab(target: str) -> dict:
+    """Close the Chrome tab whose title contains `target` (case-insensitive substring).
+
+    The matching tab's own Close button is invoked when Chrome exposes it, so background tabs
+    close without touching the keyboard. Otherwise the tab is clicked, its selected state is
+    verified, and only then is Ctrl+W sent. When no tab matches, Ctrl+W is never pressed and the
+    visible tab titles are listed instead. Raises BridgeError with a clear message on failure.
+    """
+    _require_windows("Closing a Chrome tab")
+    auto = _uiautomation()
+    try:
+        root = auto.GetRootControl()
+    except Exception as exc:
+        raise BridgeError(f"Windows UI Automation is not available ({exc.__class__.__name__}).", 500) from exc
+    windows = _chrome_windows_from(root)
+    tab, titles = find_chrome_tab(target, windows)
+    if tab is None:
+        raise BridgeError(_tab_not_found_message(target, titles), 400)
+
+    title = _control_name(tab) or target
+    short = _short_tab_title(title)
+    close_button = _tab_close_button(tab)
+    if close_button is not None:
+        try:
+            close_button.GetInvokePattern().Invoke()
+        except Exception:
+            try:
+                close_button.Click(simulateMove=False)
+            except Exception as exc:
+                raise BridgeError(
+                    f'Chrome would not close the tab "{short}" ({exc.__class__.__name__}).', 500
+                ) from exc
+        return {"ok": True, "message": f'Closed the tab "{short}".', "tab": title, "method": "close_button"}
+
+    # No Close button exposed: select the exact tab, verify that it is now selected, and only
+    # then send Ctrl+W. Never press Ctrl+W unless the selection is confirmed.
+    try:
+        tab.Click(simulateMove=False)
+    except Exception as exc:
+        raise BridgeError(
+            f'Chrome would not select the tab "{short}", so I did not press Ctrl+W ({exc.__class__.__name__}).',
+            500,
+        ) from exc
+    if _tab_is_selected(tab) is not True:
+        raise BridgeError(
+            f'I found the tab "{short}" but could not confirm it was selected, so I did not press Ctrl+W.',
+            500,
+        )
+    _press_keys("ctrl+w")
+    return {"ok": True, "message": f'Closed the tab "{short}".', "tab": title, "method": "ctrl+w"}
+
+
 def _battery_status() -> dict | None:
     if sys.platform != "win32":
         return None
@@ -685,6 +989,20 @@ def _do_lock(command: dict) -> dict:
     return {"ok": True, "message": "Locked the laptop."}
 
 
+def _do_close_tab(command: dict) -> dict:
+    return close_chrome_tab(command["target"])
+
+
+def _do_hibernate(command: dict) -> dict:
+    _hibernate_pc()
+    return {"ok": True, "message": "Hibernating the laptop."}
+
+
+def _do_sleep(command: dict) -> dict:
+    _sleep_pc()
+    return {"ok": True, "message": "Putting the laptop to sleep."}
+
+
 ActionHandler = Callable[[dict], dict]
 _DEFAULT_HANDLERS: dict[str, ActionHandler] = {
     "open_app": _do_open_app,
@@ -692,9 +1010,12 @@ _DEFAULT_HANDLERS: dict[str, ActionHandler] = {
     "type_text": _do_type_text,
     "press_keys": _do_press_keys,
     "media": _do_media,
+    "close_tab": _do_close_tab,
     "status": _do_status,
     "system_status": _do_system_status,
     "lock": _do_lock,
+    "hibernate": _do_hibernate,
+    "sleep": _do_sleep,
 }
 
 

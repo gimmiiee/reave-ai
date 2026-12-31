@@ -1,2 +1,5 @@
-# No third-party packages are needed: the PC bridge uses only the Python standard library.
+# Only the optional close_tab action needs a third-party package (UI Automation on Windows).
+# Everything else in the bridge uses the Python standard library, so the bridge still starts
+# without it; close_tab replies with a clear install hint until this is installed.
 # Python 3.10 or newer is recommended (tested with Python 3.14 on Windows).
+uiautomation>=2.0.18

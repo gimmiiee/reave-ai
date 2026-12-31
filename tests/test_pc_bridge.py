@@ -1,12 +1,15 @@
 from __future__ import annotations
 
+import ctypes
 import http.client
 import json
 import logging
 import socket
+import subprocess
 import sys
 import threading
 from contextlib import contextmanager
+from types import SimpleNamespace
 
 import pytest
 
@@ -789,3 +792,430 @@ def test_end_to_end_action_validation_and_dispatch_over_http(monkeypatch):
             assert status == 400, body
             assert payload["ok"] is False and payload["error"] and payload["message"] == payload["error"]
     assert recorded == [("launch", "notepad"), ("type", "hello sir"), ("lock",)]
+
+
+# --------------------------------------------------------------------------- close_tab / hibernate / sleep
+class FakeControl:
+    """Minimal stand-in for a uiautomation control used by the close_tab tests."""
+
+    def __init__(
+        self,
+        type_name,
+        name="",
+        *,
+        class_name="",
+        children=(),
+        invoke_fails=False,
+        click_fails=False,
+        selected=None,
+    ):
+        self.ControlTypeName = type_name
+        self.Name = name
+        self.ClassName = class_name
+        self._children = list(children)
+        self.invoke_fails = invoke_fails
+        self.click_fails = click_fails
+        self.selected = selected
+        self.invoked = 0
+        self.clicked = 0
+
+    def GetChildren(self):
+        return list(self._children)
+
+    def GetInvokePattern(self):
+        def invoke():
+            self.invoked += 1
+            if self.invoke_fails:
+                raise RuntimeError("invoke failed")
+        return SimpleNamespace(Invoke=invoke)
+
+    def Click(self, simulateMove=True):
+        self.clicked += 1
+        if self.click_fails:
+            raise RuntimeError("click failed")
+
+    def GetSelectionItemPattern(self):
+        if self.selected is None:
+            raise AttributeError("no selection pattern")
+        return SimpleNamespace(IsSelected=self.selected)
+
+
+def fake_tab(title, *, close_button=True, selected=None, invoke_fails=False, click_fails=False):
+    children = []
+    if close_button:
+        children.append(FakeControl(
+            "ButtonControl", "Close", class_name="TabCloseButton", invoke_fails=invoke_fails, click_fails=click_fails,
+        ))
+    return FakeControl("TabItemControl", title, children=children, selected=selected, click_fails=click_fails)
+
+
+def chrome_window(*tabs, title="Google Chrome"):
+    return FakeControl("WindowControl", title, class_name=bridge.CHROME_WINDOW_CLASS, children=[
+        FakeControl("TabControl", "", children=list(tabs)),
+    ])
+
+
+def fake_auto(*windows):
+    root = FakeControl("PaneControl", "Desktop", children=list(windows))
+    return SimpleNamespace(GetRootControl=lambda: root)
+
+
+def patch_close_tab(monkeypatch, auto):
+    pressed = []
+    monkeypatch.setattr(bridge, "_require_windows", lambda what: None)
+    monkeypatch.setattr(bridge, "_uiautomation", lambda: auto)
+    monkeypatch.setattr(bridge, "_press_keys", lambda combo: pressed.append(combo))
+    return pressed
+
+
+def test_normalize_close_tab_and_power_actions():
+    assert bridge.normalize_command({"action": "close_tab", "target": "  ChatGPT   tab ", "text": "ignored"}) == {
+        "action": "close_tab", "target": "ChatGPT tab", "text": "",
+    }
+    assert bridge.normalize_command({"action": " CLOSE_TAB ", "target": "gmail"})["target"] == "gmail"
+    for bad in ("", "   ", "x" * (bridge.MAX_TAB_TARGET_LENGTH + 1), "tab\x00name", "tab\x07name"):
+        with pytest.raises(bridge.BridgeError) as excinfo:
+            bridge.normalize_command({"action": "close_tab", "target": bad})
+        assert excinfo.value.status == 400 and excinfo.value.message
+    # hibernate and sleep are argument-less actions like lock and status.
+    for action in ("hibernate", "sleep"):
+        assert action in bridge.ACTIONS
+        assert bridge.normalize_command({"action": action, "target": "stray", "text": "stray"}) == {
+            "action": action, "target": "", "text": "",
+        }
+    assert {"close_tab", "hibernate", "sleep"} <= set(bridge.ACTIONS)
+
+
+def test_close_tab_invokes_only_the_matching_tabs_own_close_button(monkeypatch):
+    gmail = fake_tab("Inbox - Gmail")
+    chatgpt = fake_tab("ChatGPT - Google Chrome")
+    youtube = fake_tab("(130) YouTube")
+    other_app_tab = fake_tab("ChatGPT in another app")
+    chrome = chrome_window(gmail, chatgpt, youtube)
+    other_app = FakeControl("WindowControl", "Other app", class_name="NotChrome", children=[other_app_tab])
+    auto = fake_auto(other_app, FakeControl("WindowControl", "freecode", class_name=bridge.CHROME_WINDOW_CLASS), chrome)
+    pressed = patch_close_tab(monkeypatch, auto)
+
+    # Only real Chrome windows are searched (other apps may share Chrome's window class but have no tabs).
+    root = auto.GetRootControl()
+    windows = bridge._chrome_windows_from(root)
+    assert windows == [root.GetChildren()[1], chrome]
+    assert other_app not in windows
+    tab, titles = bridge.find_chrome_tab("chatgpt", windows)
+    assert tab is chatgpt and tab is not other_app_tab
+    # Titles seen up to (and including) the match; it stops searching once it finds one.
+    assert titles == ["Inbox - Gmail", "ChatGPT - Google Chrome"]
+    # A keyword with no match lists every visible tab in Chrome, in order.
+    missing, seen = bridge.find_chrome_tab("netflix", windows)
+    assert missing is None and seen == ["Inbox - Gmail", "ChatGPT - Google Chrome", "(130) YouTube"]
+
+    result = bridge.execute_command({"action": "close_tab", "target": "CHATGPT"})
+    assert result == {
+        "ok": True, "action": "close_tab", "message": 'Closed the tab "ChatGPT - Google Chrome".',
+        "tab": "ChatGPT - Google Chrome", "method": "close_button",
+    }
+    # Exactly that tab's Close button was invoked; nothing was clicked and ctrl+w was never sent.
+    chatgpt_close = chatgpt.GetChildren()[0]
+    assert chatgpt_close.invoked == 1 and chatgpt_close.clicked == 0
+    assert gmail.GetChildren()[0].invoked == 0 and youtube.GetChildren()[0].invoked == 0
+    assert other_app_tab.GetChildren()[0].invoked == 0
+    assert chatgpt.clicked == 0 and pressed == []
+
+
+def test_close_tab_searches_every_chrome_window(monkeypatch):
+    first = chrome_window(fake_tab("Inbox - Gmail"), title="Gmail - Google Chrome")
+    youtube = fake_tab("(130) YouTube")
+    second = chrome_window(fake_tab("New Tab"), youtube, title="New Tab - Google Chrome")
+    pressed = patch_close_tab(monkeypatch, fake_auto(first, second))
+    result = bridge.execute_command({"action": "close_tab", "target": "youtube"})
+    assert result["ok"] is True and result["tab"] == "(130) YouTube"
+    assert youtube.GetChildren()[0].invoked == 1 and pressed == []
+
+
+def test_close_tab_without_a_match_never_presses_ctrl_w_and_lists_visible_tabs(monkeypatch):
+    gmail = fake_tab("Inbox - Gmail")
+    chatgpt = fake_tab("ChatGPT - Google Chrome")
+    long_title = "Billing | Fish Audio | Best AI Text To Speech & Free Voice Cloning"
+    billing = fake_tab(long_title)
+    pressed = patch_close_tab(monkeypatch, fake_auto(chrome_window(gmail, chatgpt, billing)))
+
+    with pytest.raises(bridge.BridgeError) as excinfo:
+        bridge.execute_command({"action": "close_tab", "target": "netflix"})
+    message = excinfo.value.message
+    assert excinfo.value.status == 400
+    assert 'No open Chrome tab matches "netflix"' in message
+    assert "so I did not press Ctrl+W" in message
+    assert "Visible tabs: Inbox - Gmail, ChatGPT - Google Chrome, Billing | Fish Audio | Best AI Text To..." in message
+    # Nothing was clicked, selected or closed, and ctrl+w was never sent.
+    assert pressed == []
+    assert all(tab.clicked == 0 for tab in (gmail, chatgpt, billing))
+    assert all(tab.GetChildren()[0].invoked == 0 for tab in (gmail, chatgpt, billing))
+
+
+def test_tab_not_found_message_truncates_long_lists_and_handles_no_tabs(monkeypatch):
+    titles = [f"Tab {i} " + "with a fairly long descriptive title that keeps going" for i in range(1, 13)]
+    message = bridge._tab_not_found_message("netflix", titles)
+    assert message.startswith('No open Chrome tab matches "netflix", so I did not press Ctrl+W.')
+    assert "more" in message and "..." in message
+    listing = bridge._format_tab_list(titles)
+    assert len(listing) <= bridge.MAX_TAB_MESSAGE_LENGTH
+    assert len(message) <= bridge.MAX_TAB_MESSAGE_LENGTH + 120
+    # No tab is dropped when there are only a few: all of them are listed.
+    few = titles[:3]
+    assert bridge._format_tab_list(few) == ", ".join(bridge._short_tab_title(x) for x in few)
+    assert "more" not in bridge._format_tab_list(few)
+    # Titles are cut on a word boundary with an ellipsis, never mid-word.
+    short = bridge._short_tab_title("Billing | Fish Audio | Best AI Text To Speech & Free Voice Cloning")
+    assert len(short) <= bridge.MAX_TAB_TITLE_LENGTH and short.endswith("...") and short[:-3].split(" ")[-1] == "To"
+    assert bridge._short_tab_title("  Inbox   -  Gmail ") == "Inbox - Gmail"
+    assert bridge._short_tab_title("x" * 100) == "x" * (bridge.MAX_TAB_TITLE_LENGTH - 3) + "..."
+
+    none = bridge._tab_not_found_message("netflix", [])
+    assert "did not press Ctrl+W" in none and "could not see any open tabs" in none
+
+
+def test_close_tab_reports_no_tabs_when_chrome_is_not_open(monkeypatch):
+    pressed = patch_close_tab(monkeypatch, fake_auto(FakeControl("WindowControl", "Notepad", class_name="Notepad")))
+    with pytest.raises(bridge.BridgeError) as excinfo:
+        bridge.execute_command({"action": "close_tab", "target": "chatgpt"})
+    assert excinfo.value.status == 400
+    assert "could not see any open tabs in Google Chrome" in excinfo.value.message
+    assert pressed == []
+
+
+def test_close_tab_falls_back_to_ctrl_w_only_after_the_tab_is_confirmed_selected(monkeypatch):
+    events = []
+    selected_tab = fake_tab("ChatGPT - Google Chrome", close_button=False, selected=False)
+
+    def record_click(self, simulateMove=True):
+        events.append("click")
+        self.clicked += 1
+        # Clicking the tab selects it, as Chrome does.
+        if self is selected_tab:
+            self.selected = True
+
+    monkeypatch.setattr(FakeControl, "Click", record_click)
+    pressed = patch_close_tab(monkeypatch, fake_auto(chrome_window(selected_tab)))
+    monkeypatch.setattr(bridge, "_press_keys", lambda combo: (events.append(("press", combo)), pressed.append(combo)))
+
+    result = bridge.execute_command({"action": "close_tab", "target": "chatgpt"})
+    assert result == {
+        "ok": True, "action": "close_tab", "message": 'Closed the tab "ChatGPT - Google Chrome".',
+        "tab": "ChatGPT - Google Chrome", "method": "ctrl+w",
+    }
+    assert events == ["click", ("press", "ctrl+w")]
+
+    # If the tab is not selected after the click, ctrl+w must not be pressed.
+    unselected = fake_tab("Docs - Google Chrome", close_button=False, selected=False)
+    pressed = patch_close_tab(monkeypatch, fake_auto(chrome_window(unselected)))
+    with pytest.raises(bridge.BridgeError) as excinfo:
+        bridge.execute_command({"action": "close_tab", "target": "docs"})
+    assert "could not confirm it was selected, so I did not press Ctrl+W" in excinfo.value.message
+    assert unselected.clicked == 1 and pressed == []
+
+    # If the selection pattern is unavailable, ctrl+w must not be pressed either.
+    no_pattern = fake_tab("Docs - Google Chrome", close_button=False, selected=None)
+    pressed = patch_close_tab(monkeypatch, fake_auto(chrome_window(no_pattern)))
+    with pytest.raises(bridge.BridgeError) as excinfo:
+        bridge.execute_command({"action": "close_tab", "target": "docs"})
+    assert "could not confirm it was selected" in excinfo.value.message
+    assert no_pattern.clicked == 1 and pressed == []
+
+    # If clicking the tab fails, ctrl+w must not be pressed.
+    failing = fake_tab("Docs - Google Chrome", close_button=False, selected=True, click_fails=True)
+    pressed = patch_close_tab(monkeypatch, fake_auto(chrome_window(failing)))
+    monkeypatch.setattr(FakeControl, "Click", lambda self, simulateMove=True: (_ for _ in ()).throw(RuntimeError("click failed")))
+    with pytest.raises(bridge.BridgeError) as excinfo:
+        bridge.execute_command({"action": "close_tab", "target": "docs"})
+    assert "would not select the tab" in excinfo.value.message and "did not press Ctrl+W" in excinfo.value.message
+    assert pressed == []
+
+
+def test_close_tab_close_button_failure_falls_back_to_click_and_never_ctrl_w(monkeypatch):
+    broken = fake_tab("ChatGPT - Google Chrome", invoke_fails=True, selected=True)
+    pressed = patch_close_tab(monkeypatch, fake_auto(chrome_window(broken)))
+    result = bridge.execute_command({"action": "close_tab", "target": "chatgpt"})
+    assert result["ok"] is True and result["method"] == "close_button"
+    close_button = broken.GetChildren()[0]
+    assert close_button.invoked == 1 and close_button.clicked == 1
+    assert broken.clicked == 0 and pressed == []
+
+    # If neither the Close button nor its fallback click works, the tab is not closed and ctrl+w is not sent.
+    dead = fake_tab("ChatGPT - Google Chrome", invoke_fails=True, click_fails=True, selected=True)
+    pressed = patch_close_tab(monkeypatch, fake_auto(chrome_window(dead)))
+    with pytest.raises(bridge.BridgeError) as excinfo:
+        bridge.execute_command({"action": "close_tab", "target": "chatgpt"})
+    assert excinfo.value.status == 500
+    assert "Chrome would not close the tab" in excinfo.value.message
+    assert pressed == []
+
+
+def test_close_tab_reports_a_clear_hint_when_uiautomation_is_missing(monkeypatch):
+    monkeypatch.setitem(sys.modules, "uiautomation", None)
+    with pytest.raises(bridge.BridgeError) as excinfo:
+        bridge._uiautomation()
+    assert excinfo.value.status == 500
+    assert "uiautomation" in excinfo.value.message and "pip install" in excinfo.value.message
+    # close_tab surfaces the same hint instead of crashing or pressing ctrl+w.
+    pressed = []
+    monkeypatch.setattr(bridge, "_require_windows", lambda what: None)
+    monkeypatch.setattr(bridge, "_press_keys", lambda combo: pressed.append(combo))
+    with pytest.raises(bridge.BridgeError) as excinfo:
+        bridge.close_chrome_tab("chatgpt")
+    assert "uiautomation" in excinfo.value.message and pressed == []
+
+
+def test_execute_command_power_and_close_tab_handlers_are_wired(monkeypatch):
+    recorded = []
+    monkeypatch.setattr(bridge, "_hibernate_pc", lambda: recorded.append("hibernate"))
+    monkeypatch.setattr(bridge, "_sleep_pc", lambda: recorded.append("sleep"))
+    monkeypatch.setattr(
+        bridge, "close_chrome_tab",
+        lambda target: recorded.append(("close_tab", target)) or {
+            "ok": True, "message": 'Closed the tab "ChatGPT - Google Chrome".', "tab": "ChatGPT - Google Chrome",
+        },
+    )
+    assert bridge.execute_command({"action": "hibernate"}) == {
+        "ok": True, "action": "hibernate", "message": "Hibernating the laptop.",
+    }
+    assert bridge.execute_command({"action": "sleep"}) == {
+        "ok": True, "action": "sleep", "message": "Putting the laptop to sleep.",
+    }
+    closed = bridge.execute_command({"action": "close_tab", "target": "chatgpt"})
+    assert closed["ok"] is True and closed["action"] == "close_tab" and closed["tab"] == "ChatGPT - Google Chrome"
+    assert recorded == ["hibernate", "sleep", ("close_tab", "chatgpt")]
+
+
+def test_hibernate_runs_shutdown_with_the_fixed_h_argument_and_reports_errors(monkeypatch):
+    calls = []
+
+    def fake_run(args, **kwargs):
+        calls.append((list(args), kwargs))
+        return SimpleNamespace(returncode=0, stdout=b"", stderr=b"")
+
+    real_require_windows = bridge._require_windows
+    monkeypatch.setattr(bridge, "_require_windows", lambda what: None)
+    monkeypatch.setattr(bridge.subprocess, "run", fake_run)
+    bridge._hibernate_pc()
+    args, kwargs = calls[0]
+    assert args[0].lower().endswith("shutdown.exe") or args[0].lower() == "shutdown"
+    assert args[1:] == ["/h"]  # fixed argument, never request data
+    assert kwargs["shell"] is False and kwargs["check"] is False and kwargs["timeout"] == 15
+
+    # A non-zero exit code (for example hibernation disabled) is reported with Windows' own text.
+    monkeypatch.setattr(bridge.subprocess, "run", lambda *a, **k: SimpleNamespace(
+        returncode=1, stdout=b"", stderr=b"Hibernation is not enabled on this system.\r\n",
+    ))
+    with pytest.raises(bridge.BridgeError) as excinfo:
+        bridge._hibernate_pc()
+    assert excinfo.value.status == 500
+    assert excinfo.value.message == "Windows could not hibernate the laptop: Hibernation is not enabled on this system."
+
+    # A silent non-zero exit still names the exit code.
+    monkeypatch.setattr(bridge.subprocess, "run", lambda *a, **k: SimpleNamespace(returncode=5, stdout=b"", stderr=b""))
+    with pytest.raises(bridge.BridgeError) as excinfo:
+        bridge._hibernate_pc()
+    assert "exit code 5" in excinfo.value.message
+
+    def boom(*a, **k):
+        raise OSError("no shutdown.exe")
+
+    monkeypatch.setattr(bridge.subprocess, "run", boom)
+    with pytest.raises(bridge.BridgeError) as excinfo:
+        bridge._hibernate_pc()
+    assert "could not hibernate the laptop (OSError)" in excinfo.value.message
+
+    def slow(*a, **k):
+        raise subprocess.TimeoutExpired("shutdown.exe /h", 15)
+
+    monkeypatch.setattr(bridge.subprocess, "run", slow)
+    with pytest.raises(bridge.BridgeError) as excinfo:
+        bridge._hibernate_pc()
+    assert "did not answer the request to hibernate the laptop in time" in excinfo.value.message
+
+    # Outside Windows the action is refused before anything is run.
+    called = []
+    monkeypatch.setattr(bridge, "_require_windows", real_require_windows)
+    monkeypatch.setattr(bridge.subprocess, "run", lambda *a, **k: called.append(1))
+    monkeypatch.setattr(bridge.sys, "platform", "linux")
+    with pytest.raises(bridge.BridgeError) as excinfo:
+        bridge._hibernate_pc()
+    assert "only supported on Windows" in excinfo.value.message and called == []
+
+
+def test_sleep_pc_uses_the_windows_power_api(monkeypatch):
+    monkeypatch.setattr(bridge.sys, "platform", "win32")
+    recorded = []
+
+    class FakePowerProf:
+        def __init__(self, result=1, error=None):
+            self.result = result
+            self.error = error
+
+            def set_suspend_state(*args):
+                recorded.append(args)
+                if error is not None:
+                    raise error
+                return result
+
+            set_suspend_state.argtypes = None
+            set_suspend_state.restype = None
+            self.SetSuspendState = set_suspend_state
+
+    current = {"dll": FakePowerProf(1)}
+    monkeypatch.setattr(ctypes, "WinDLL", lambda name, use_last_error=False: (
+        recorded.append(("dll", name)) or current["dll"]
+    ), raising=False)
+
+    bridge._sleep_pc()
+    assert recorded[-1] == (0, 1, 0)  # sleep (not hibernate), forced, wake events enabled
+    assert ("dll", "powrprof") in recorded
+
+    current["dll"] = FakePowerProf(0)
+    with pytest.raises(bridge.BridgeError) as excinfo:
+        bridge._sleep_pc()
+    assert excinfo.value.status == 500 and "refused to put the laptop to sleep" in excinfo.value.message
+
+    current["dll"] = FakePowerProf(error=OSError("no powrprof"))
+    with pytest.raises(bridge.BridgeError) as excinfo:
+        bridge._sleep_pc()
+    assert "could not put the laptop to sleep (OSError)" in excinfo.value.message
+
+    monkeypatch.setattr(bridge.sys, "platform", "linux")
+    with pytest.raises(bridge.BridgeError) as excinfo:
+        bridge._sleep_pc()
+    assert "only supported on Windows" in excinfo.value.message
+
+
+def test_end_to_end_close_tab_hibernate_and_sleep_over_http(monkeypatch):
+    monkeypatch.setattr(bridge, "_require_windows", lambda what: None)
+    gmail = fake_tab("Inbox - Gmail")
+    chatgpt = fake_tab("ChatGPT - Google Chrome")
+    monkeypatch.setattr(bridge, "_uiautomation", lambda: fake_auto(chrome_window(gmail, chatgpt)))
+    monkeypatch.setattr(bridge, "_hibernate_pc", lambda: None)
+    monkeypatch.setattr(bridge, "_sleep_pc", lambda: None)
+
+    with running_bridge(executor=bridge.execute_command) as (port, _calls):
+        status, _, payload = call(port, "POST", "/action", token=TOKEN, body={"action": "close_tab", "target": "chatgpt"})
+        assert status == 200
+        assert payload == {
+            "ok": True, "action": "close_tab", "message": 'Closed the tab "ChatGPT - Google Chrome".',
+            "tab": "ChatGPT - Google Chrome", "method": "close_button",
+        }
+        assert chatgpt.GetChildren()[0].invoked == 1 and gmail.GetChildren()[0].invoked == 0
+
+        status, _, payload = call(port, "POST", "/action", token=TOKEN, body={"action": "close_tab", "target": "netflix"})
+        assert status == 400 and payload["ok"] is False
+        assert 'No open Chrome tab matches "netflix"' in payload["error"]
+        assert "did not press Ctrl+W" in payload["error"]
+        assert "Inbox - Gmail, ChatGPT - Google Chrome" in payload["error"]
+        assert payload["message"] == payload["error"]
+        assert chatgpt.GetChildren()[0].invoked == 1
+
+        status, _, payload = call(port, "POST", "/action", token=TOKEN, body={"action": "close_tab", "target": "  "})
+        assert status == 400 and payload["ok"] is False and "which Chrome tab to close" in payload["error"]
+
+        status, _, payload = call(port, "POST", "/action", token=TOKEN, body={"action": "hibernate"})
+        assert status == 200 and payload == {"ok": True, "action": "hibernate", "message": "Hibernating the laptop."}
+        status, _, payload = call(port, "POST", "/action", token=TOKEN, body={"action": "sleep"})
+        assert status == 200 and payload == {"ok": True, "action": "sleep", "message": "Putting the laptop to sleep."}
