@@ -19,6 +19,11 @@ from .email_watcher import email_fallback_opener, format_mailboxes_for_prompt
 logger = logging.getLogger("jarvis.brain")
 
 GROQ_BASE_URL = "https://api.groq.com/openai/v1"
+# Optional fallback provider: Google Gemini exposes an OpenAI-compatible chat endpoint, so the
+# same chat payload works unchanged (browser_search is skipped because it is Groq-only). Only
+# used for chat completions after every Groq model returns HTTP 429.
+GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai/"
+GEMINI_FALLBACK_MODELS = ("gemini-3.5-flash-lite", "gemini-3.1-flash-lite")
 WEATHER_URL = "https://api.open-meteo.com/v1/forecast"
 GEOCODE_URL = "https://geocoding-api.open-meteo.com/v1/search"
 
@@ -313,14 +318,22 @@ def with_browser_search(payload: dict, model: Any) -> dict:
     }
 
 
-def _friendly_groq_error(status: int, detail: str, what: str) -> str:
+def _friendly_provider_error(provider: str, status: int, detail: str, what: str) -> str:
     if status in (401, 403):
-        return f"Groq rejected the API key while handling {what}."
+        return f"{provider} rejected the API key while handling {what}."
     if status == 429:
-        return f"Groq is rate-limiting {what} right now."
+        return f"{provider} is rate-limiting {what} right now."
     if status >= 500:
-        return f"Groq is having trouble with {what} right now."
-    return f"Groq could not handle {what}" + (f": {detail}" if detail else ".")
+        return f"{provider} is having trouble with {what} right now."
+    return f"{provider} could not handle {what}" + (f": {detail}" if detail else ".")
+
+
+def _friendly_groq_error(status: int, detail: str, what: str) -> str:
+    return _friendly_provider_error("Groq", status, detail, what)
+
+
+def _friendly_gemini_error(status: int, detail: str, what: str) -> str:
+    return _friendly_provider_error("Gemini", status, detail, what)
 
 
 _URL_RE = re.compile(r"(?:https?://|www\.)\S+", re.I)
@@ -529,6 +542,8 @@ class JarvisBrain:
         pc_bridge_key: str = "",
         client: httpx.AsyncClient | None = None,
         groq_base_url: str = GROQ_BASE_URL,
+        gemini_api_key: str = "",
+        gemini_base_url: str = GEMINI_BASE_URL,
         weather_url: str = WEATHER_URL,
         geocode_url: str = GEOCODE_URL,
         timeout: float = 60.0,
@@ -545,6 +560,12 @@ class JarvisBrain:
         # pc_bridge_key is accepted as an older keyword alias for pc_bridge_token.
         self._pc_bridge_token = pc_bridge_token or pc_bridge_key
         self._groq_base_url = groq_base_url.rstrip("/")
+        # Optional second provider: when every Groq chat model is rate-limited (HTTP 429) and a
+        # Gemini key is configured, chat completions switch to Gemini's OpenAI-compatible endpoint
+        # instead of waiting on Groq's exhausted buckets. An empty key keeps the Groq-only behavior.
+        self._gemini_api_key = (gemini_api_key or "").strip()
+        self._gemini_base_url = (gemini_base_url or GEMINI_BASE_URL).rstrip("/")
+        self.gemini_fallback_models = list(GEMINI_FALLBACK_MODELS)
         self._weather_url = weather_url
         self._geocode_url = geocode_url
         self._clock = clock or (lambda: datetime.now().astimezone())
@@ -844,11 +865,14 @@ class JarvisBrain:
 
         Chat completions walk self.model_chain ([chat model, *fallback models]): on a 429 rate
         limit the wrapper logs the switch and immediately tries the next model, with no sleep.
-        Only when every model in the chain is rate-limited does it wait RATE_LIMIT_RETRY_DELAYS
-        (2.0 s then 3.5 s) and try the whole chain again. Server errors and network blips keep
-        the single shorter 0.8 second pause. Calls without a JSON model (speech recognition)
-        have no fallback chain and keep the plain 429 retry. Once the retries are used up the
-        BrainError propagates so the caller can fall back to an apology or a plain opener.
+        When every model in the chain is rate-limited and a Gemini key is configured, chat
+        completions switch straight to Gemini (gemini-3.5-flash-lite, then gemini-3.1-flash-lite)
+        instead of waiting on Groq; without a Gemini key the wrapper waits RATE_LIMIT_RETRY_DELAYS
+        (2.0 s then 3.5 s) and tries the whole Groq chain again. Server errors and network blips
+        keep the single shorter 0.8 second pause. Calls without a JSON model (speech recognition)
+        never use Gemini, have no fallback chain and keep the plain 429 retry. Once the retries
+        are used up the BrainError propagates so the caller can fall back to an apology or a
+        plain opener.
         """
         headers = {
             "Authorization": f"Bearer {self._groq_api_key}",
@@ -893,6 +917,16 @@ class JarvisBrain:
                     )
                     model_index += 1
                     continue
+                # Every model in the chain is rate-limited. With a Gemini key configured, switch
+                # providers right away instead of sleeping on Groq's exhausted buckets; only chat
+                # completions (json_body present) can switch. Without a key the Groq-only retry
+                # behaviour below is unchanged.
+                if self._gemini_api_key and json_body is not None:
+                    logger.warning(
+                        "Groq rate limit (429) on all %d models (%s) while handling %s; falling back to Gemini",
+                        len(chain), ", ".join(str(name) for name in chain), what,
+                    )
+                    return await self._post_gemini(json_body, what=what)
                 # Every model in the chain is rate-limited: wait out Groq's window, then start over.
                 if rate_limit_retries >= len(RATE_LIMIT_RETRY_DELAYS):
                     break
@@ -917,6 +951,74 @@ class JarvisBrain:
             short_retry_used = True
             await asyncio.sleep(RETRY_DELAY_SECONDS)
         raise BrainError(last_problem or f"Groq could not handle {what}.", rate_limited=last_was_rate_limit)
+
+    async def _post_gemini(self, json_body: dict, *, what: str) -> httpx.Response:
+        """POST a chat completion to Gemini's OpenAI-compatible endpoint after Groq is exhausted.
+
+        Tries gemini-3.5-flash-lite, then gemini-3.1-flash-lite. Only Gemini's own chain is
+        retried: when both Gemini models are rate-limited the wrapper waits
+        RATE_LIMIT_RETRY_DELAYS (2.0 s then 3.5 s) and restarts the Gemini chain, never Groq's
+        already-dead buckets. Server errors and network blips get the single shorter 0.8 second
+        pause. Browser search is never added for a Gemini model (it is Groq-only). Raises a
+        Gemini-worded BrainError, with rate_limited=True only when every attempt ended in 429.
+        """
+        headers = {
+            "Authorization": f"Bearer {self._gemini_api_key}",
+            "Accept": "application/json",
+            "User-Agent": "JARVIS-SIP-Agent/1.0",
+        }
+        url = f"{self._gemini_base_url}/chat/completions"
+        chain = list(self.gemini_fallback_models)
+        last_problem = ""
+        last_was_rate_limit = False
+        rate_limit_retries = 0
+        short_retry_used = False
+        model_index = 0
+        while True:
+            model = chain[model_index]
+            body = with_browser_search({**json_body, "model": model}, model)
+            rate_limited = False
+            try:
+                response = await self._client.post(url, headers=headers, json=body)
+            except httpx.HTTPError as exc:
+                last_problem = f"Gemini is unreachable ({exc.__class__.__name__})."
+            else:
+                if response.status_code == 200:
+                    return response
+                detail = _error_message(response)
+                if response.status_code not in (429, 500, 502, 503, 504):
+                    raise BrainError(_friendly_gemini_error(response.status_code, detail, what))
+                last_problem = _friendly_gemini_error(response.status_code, detail, what)
+                rate_limited = response.status_code == 429
+            last_was_rate_limit = rate_limited
+            if rate_limited:
+                if model_index + 1 < len(chain):
+                    next_model = chain[model_index + 1]
+                    logger.warning(
+                        "Gemini rate limit (429) on %s; falling back to %s (%s)",
+                        model, next_model, what,
+                    )
+                    model_index += 1
+                    continue
+                # Every Gemini model is rate-limited: wait out the window, then restart Gemini
+                # only. Groq is not tried again on this request.
+                if rate_limit_retries >= len(RATE_LIMIT_RETRY_DELAYS):
+                    break
+                delay = RATE_LIMIT_RETRY_DELAYS[rate_limit_retries]
+                rate_limit_retries += 1
+                model_index = 0
+                logger.warning(
+                    "Gemini rate limit (429) on all %d models (%s) while handling %s; retry %d of %d in %.1f s",
+                    len(chain), ", ".join(str(name) for name in chain), what,
+                    rate_limit_retries, len(RATE_LIMIT_RETRY_DELAYS), delay,
+                )
+                await asyncio.sleep(delay)
+                continue
+            if short_retry_used:
+                break
+            short_retry_used = True
+            await asyncio.sleep(RETRY_DELAY_SECONDS)
+        raise BrainError(last_problem or f"Gemini could not handle {what}.", rate_limited=last_was_rate_limit)
 
     # ------------------------------------------------------------------ tools
     async def run_tool(self, name: str, arguments: dict) -> dict | str:

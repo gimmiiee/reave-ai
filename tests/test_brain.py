@@ -596,6 +596,291 @@ async def test_reply_falls_through_the_whole_chain_before_sleeping_and_gives_up_
     assert sum("retry 2 of 2 in 3.5 s" in message and "all 3 models" in message for message in messages) == 1
 
 
+GEMINI_TEST_URL = "https://gemini.test/v1beta/openai"
+GEMINI_DEFAULT_URL = "https://generativelanguage.googleapis.com/v1beta/openai"
+
+
+async def test_groq_rate_limit_falls_back_to_gemini_immediately_without_retrying_groq(monkeypatch, caplog):
+    groq_payloads: list[dict] = []
+    gemini_requests: list[httpx.Request] = []
+    sleeps: list[float] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url).startswith(GEMINI_TEST_URL):
+            gemini_requests.append(request)
+            return chat_response("Gemini here, sir.")
+        groq_payloads.append(json.loads(request.content))
+        return httpx.Response(429, json={"error": {"message": "Rate limit reached"}})
+
+    import app.brain as brain_module
+
+    async def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+
+    monkeypatch.setattr(brain_module.asyncio, "sleep", fake_sleep)
+    brain = make_brain(
+        handler,
+        fallback_models=["openai/gpt-oss-120b", "qwen/qwen3.8-27b"],
+        gemini_api_key="gemini-test-key",
+        gemini_base_url=GEMINI_TEST_URL + "/",
+    )
+    assert brain.gemini_fallback_models == ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]
+    with caplog.at_level(logging.WARNING, logger="jarvis.brain"):
+        reply = await brain.reply([], "hello")
+
+    assert reply == "Gemini here, sir."
+    # Every Groq model is tried exactly once; the turn switches straight to Gemini with no sleep.
+    assert [payload["model"] for payload in groq_payloads] == [
+        "openai/gpt-oss-20b", "openai/gpt-oss-120b", "qwen/qwen3.8-27b",
+    ]
+    assert sleeps == []
+    assert len(gemini_requests) == 1
+    gemini_request = gemini_requests[0]
+    assert str(gemini_request.url) == GEMINI_TEST_URL + "/chat/completions"
+    assert gemini_request.headers["Authorization"] == "Bearer gemini-test-key"
+    assert gemini_request.headers["Accept"] == "application/json"
+    gemini_payload = json.loads(gemini_request.content)
+    assert gemini_payload["model"] == "gemini-3.5-flash-lite"
+    # The same conversation payload is sent: client tools stay, browser_search is never added.
+    assert all(tool.get("type") != "browser_search" for tool in gemini_payload["tools"])
+    assert "citation_options" not in gemini_payload
+    assert gemini_payload["tool_choice"] == "auto"
+    assert gemini_payload["messages"][-1] == {"role": "user", "content": "hello"}
+    assert gemini_payload["temperature"] == 0.55 and gemini_payload["max_tokens"] == 450
+    messages = [record.getMessage() for record in caplog.records]
+    assert any(
+        "Groq rate limit (429) on all 3 models (openai/gpt-oss-20b, openai/gpt-oss-120b, qwen/qwen3.8-27b) "
+        "while handling the conversation; falling back to Gemini" in message
+        for message in messages
+    )
+
+
+async def test_gemini_fallback_uses_the_default_endpoint_and_walks_its_two_models(monkeypatch, caplog):
+    gemini_calls: list[httpx.Request] = []
+    sleeps: list[float] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url).startswith(GEMINI_DEFAULT_URL):
+            gemini_calls.append(request)
+            model = json.loads(request.content)["model"]
+            if len(gemini_calls) == 1:
+                assert model == "gemini-3.5-flash-lite"
+                return httpx.Response(429, json={"error": {"message": "Rate limit reached"}})
+            assert model == "gemini-3.1-flash-lite"
+            return chat_response("Back from the second Gemini model, sir.")
+        return httpx.Response(429, json={"error": {"message": "Rate limit reached"}})
+
+    import app.brain as brain_module
+
+    async def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+
+    monkeypatch.setattr(brain_module.asyncio, "sleep", fake_sleep)
+    # No gemini_base_url: the public OpenAI-compatible endpoint is used.
+    brain = make_brain(handler, fallback_models=["openai/gpt-oss-120b"], gemini_api_key="gemini-test-key")
+    with caplog.at_level(logging.WARNING, logger="jarvis.brain"):
+        reply = await brain.reply([], "hello")
+
+    assert reply == "Back from the second Gemini model, sir."
+    assert [str(call.url) for call in gemini_calls] == [GEMINI_DEFAULT_URL + "/chat/completions"] * 2
+    assert [json.loads(call.content)["model"] for call in gemini_calls] == [
+        "gemini-3.5-flash-lite", "gemini-3.1-flash-lite",
+    ]
+    # Both Gemini models are tried back to back before any wait.
+    assert sleeps == []
+    messages = [record.getMessage() for record in caplog.records]
+    assert any(
+        "Gemini rate limit (429) on gemini-3.5-flash-lite; falling back to gemini-3.1-flash-lite (the conversation)" in message
+        for message in messages
+    )
+
+
+async def test_gemini_rate_limit_retries_only_gemini_and_gives_up_with_a_gemini_error(monkeypatch, caplog):
+    groq_models: list[str] = []
+    gemini_models: list[str] = []
+    sleeps: list[float] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        if str(request.url).startswith(GEMINI_TEST_URL):
+            gemini_models.append(payload["model"])
+            return httpx.Response(429, json={"error": {"message": "Rate limit reached"}})
+        groq_models.append(payload["model"])
+        return httpx.Response(429, json={"error": {"message": "Rate limit reached"}})
+
+    import app.brain as brain_module
+
+    async def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+
+    monkeypatch.setattr(brain_module.asyncio, "sleep", fake_sleep)
+    brain = make_brain(
+        handler,
+        fallback_models=["openai/gpt-oss-120b"],
+        gemini_api_key="gemini-test-key",
+        gemini_base_url=GEMINI_TEST_URL,
+    )
+    with caplog.at_level(logging.WARNING, logger="jarvis.brain"):
+        with pytest.raises(brain_module.BrainError) as info:
+            await brain.reply([], "hello")
+
+    assert info.value.rate_limited is True
+    assert "Gemini is rate-limiting the conversation right now." in str(info.value)
+    assert info.value.spoken == brain_module.UNREACHABLE_REPLY
+    # Groq is contacted exactly once per Groq model; the retries only touch Gemini's chain.
+    assert groq_models == ["openai/gpt-oss-20b", "openai/gpt-oss-120b"]
+    gemini_chain = ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]
+    assert gemini_models == gemini_chain * 3
+    assert sleeps == [2.0, 3.5]
+    messages = [record.getMessage() for record in caplog.records]
+    assert sum(
+        "Gemini rate limit (429) on all 2 models (gemini-3.5-flash-lite, gemini-3.1-flash-lite) "
+        "while handling the conversation; retry 1 of 2 in 2.0 s" in message
+        for message in messages
+    ) == 1
+    assert sum(
+        "Gemini rate limit (429) on all 2 models (gemini-3.5-flash-lite, gemini-3.1-flash-lite) "
+        "while handling the conversation; retry 2 of 2 in 3.5 s" in message
+        for message in messages
+    ) == 1
+
+
+async def test_blank_gemini_key_keeps_the_groq_only_retries(monkeypatch):
+    seen_models: list[str] = []
+    sleeps: list[float] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert "generativelanguage" not in request.url.host
+        seen_models.append(json.loads(request.content)["model"])
+        return httpx.Response(429, json={"error": {"message": "Rate limit reached"}})
+
+    import app.brain as brain_module
+
+    async def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+
+    monkeypatch.setattr(brain_module.asyncio, "sleep", fake_sleep)
+    brain = make_brain(handler, fallback_models=["openai/gpt-oss-120b"], gemini_api_key="   ")
+    with pytest.raises(brain_module.BrainError) as info:
+        await brain.reply([], "hello")
+
+    assert info.value.rate_limited is True
+    assert "Groq is rate-limiting the conversation right now." in str(info.value)
+    chain = ["openai/gpt-oss-20b", "openai/gpt-oss-120b"]
+    assert seen_models == chain * 3
+    assert sleeps == [2.0, 3.5]
+
+
+async def test_transcription_never_uses_gemini(monkeypatch):
+    gemini_calls = 0
+    groq_calls = 0
+    sleeps: list[float] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal gemini_calls, groq_calls
+        if str(request.url).startswith(GEMINI_TEST_URL):
+            gemini_calls += 1
+            return chat_response("should not be used")
+        groq_calls += 1
+        if groq_calls == 1:
+            return httpx.Response(429, json={"error": {"message": "Rate limit reached"}})
+        return httpx.Response(200, json={"text": "hello jarvis"})
+
+    import app.brain as brain_module
+
+    async def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+
+    monkeypatch.setattr(brain_module.asyncio, "sleep", fake_sleep)
+    brain = make_brain(
+        handler,
+        fallback_models=["openai/gpt-oss-120b", "qwen/qwen3.8-27b"],
+        gemini_api_key="gemini-test-key",
+        gemini_base_url=GEMINI_TEST_URL,
+    )
+    assert await brain.transcribe(b"\x00\x00" * 160) == "hello jarvis"
+    # Speech recognition stays on Groq: no fallback model, no Gemini, just the plain 429 retry.
+    assert gemini_calls == 0
+    assert groq_calls == 2
+    assert sleeps == [2.0]
+
+
+async def test_reminder_opener_falls_back_to_gemini_when_groq_is_rate_limited(monkeypatch):
+    gemini_models: list[str] = []
+    sleeps: list[float] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        if str(request.url).startswith(GEMINI_TEST_URL):
+            gemini_models.append(payload["model"])
+            return chat_response("Just a quick nudge, sir: take your medicine.")
+        return httpx.Response(429, json={"error": {"message": "Rate limit reached"}})
+
+    import app.brain as brain_module
+
+    async def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+
+    monkeypatch.setattr(brain_module.asyncio, "sleep", fake_sleep)
+    brain = make_brain(
+        handler,
+        fallback_models=["openai/gpt-oss-120b"],
+        gemini_api_key="gemini-test-key",
+        gemini_base_url=GEMINI_TEST_URL,
+    )
+    opener = await brain.compose_reminder_opener("take your medicine", now=REMINDER_NOW)
+    assert opener == "Just a quick nudge, sir: take your medicine."
+    assert gemini_models == ["gemini-3.5-flash-lite"]
+    assert sleeps == []
+
+
+async def test_gemini_fallback_continues_after_a_tool_round_succeeds(monkeypatch):
+    bridge_calls: list[dict] = []
+    gemini_payloads: list[dict] = []
+    groq_calls = 0
+    sleeps: list[float] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal groq_calls
+        if str(request.url).startswith(BRIDGE_URL):
+            bridge_calls.append(json.loads(request.content))
+            return httpx.Response(200, json={
+                "ok": True, "action": "open_url", "message": "Opened https://example.com.",
+            })
+        if str(request.url).startswith(GEMINI_TEST_URL):
+            gemini_payloads.append(json.loads(request.content))
+            return chat_response("Opened example dot com for you, sir.")
+        groq_calls += 1
+        if groq_calls == 1:
+            return chat_response(None, [tool_call("pc_command", {"action": "open_url", "target": "https://example.com"})])
+        return httpx.Response(429, json={"error": {"message": "Rate limit reached"}})
+
+    import app.brain as brain_module
+
+    async def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+
+    monkeypatch.setattr(brain_module.asyncio, "sleep", fake_sleep)
+    brain = make_brain(
+        handler,
+        pc_bridge_url=BRIDGE_URL,
+        pc_bridge_token="k",
+        fallback_models=["openai/gpt-oss-120b"],
+        gemini_api_key="gemini-test-key",
+        gemini_base_url=GEMINI_TEST_URL,
+    )
+    reply = await brain.reply([], "open example dot com")
+    assert reply == "Opened example dot com for you, sir."
+    assert bridge_calls == [{"action": "open_url", "target": "https://example.com", "text": ""}]
+    assert sleeps == []
+    assert len(gemini_payloads) == 1 and gemini_payloads[0]["model"] == "gemini-3.5-flash-lite"
+    tool_messages = [m for m in gemini_payloads[0]["messages"] if m.get("role") == "tool"]
+    assert len(tool_messages) == 1
+    result = json.loads(tool_messages[0]["content"])
+    assert result["ok"] is True and result["message"] == "Opened https://example.com."
+    assert tool_messages[0]["name"] == "pc_command"
+
+
 async def test_reply_rate_limit_after_a_successful_tool_confirms_it_instead_of_apologising(monkeypatch, caplog):
     chat_models: list[str] = []
     bridge_calls: list[dict] = []

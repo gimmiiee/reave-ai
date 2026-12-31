@@ -106,6 +106,35 @@ def test_groq_fallback_models_default_parsing_and_dedupe():
     assert make_settings(GROQ_FALLBACK_MODELS="openai/gpt-oss-120b").groq_email_model == "openai/gpt-oss-20b"
 
 
+def test_gemini_fallback_settings_defaults_custom_values_and_key_is_private():
+    default = make_settings()
+    assert default.gemini_api_key == ""
+    assert default.gemini_base_url == "https://generativelanguage.googleapis.com/v1beta/openai/"
+    assert "gemini=not configured" in default.describe()
+
+    # A blank or whitespace base URL uses the built-in default endpoint.
+    for blank in ("", "   "):
+        assert make_settings(GEMINI_BASE_URL=blank).gemini_base_url == default.gemini_base_url
+
+    configured = make_settings(GEMINI_API_KEY="gemini-test-key")
+    assert configured.gemini_api_key == "gemini-test-key"
+    assert "gemini=configured" in configured.describe()
+    assert "gemini-test-key" not in configured.describe()
+    assert "gemini-test-key" not in repr(configured)
+
+    custom = make_settings(GEMINI_API_KEY="gemini-test-key", GEMINI_BASE_URL="https://gemini.test/v1beta/openai/")
+    assert custom.gemini_base_url == "https://gemini.test/v1beta/openai/"
+    # The Gemini fallback is optional and never replaces or leaks into the Groq credentials.
+    assert custom.groq_api_key == "gsk_test"
+    assert custom.groq_email_api_key == "gsk_test"
+
+
+def test_gemini_base_url_must_be_http_or_https():
+    with pytest.raises(ConfigError) as info:
+        make_settings(GEMINI_BASE_URL="generativelanguage.googleapis.com")
+    assert "GEMINI_BASE_URL" in str(info.value)
+
+
 def test_email_triage_key_is_optional_but_does_not_replace_the_main_groq_key():
     data = env(GROQ_EMAIL_API_KEY="gsk_email")
     data.pop("GROQ_API_KEY")

@@ -24,6 +24,10 @@ DEFAULT_TARGET_SIP_URI = "sip:ghilman@sip.linphone.org"
 # Chat models tried in order when the primary GROQ_CHAT_MODEL is rate-limited (HTTP 429).
 DEFAULT_GROQ_FALLBACK_MODELS = "openai/gpt-oss-120b,qwen/qwen3.8-27b"
 
+# Google Gemini's OpenAI-compatible endpoint, used as a chat fallback when every Groq model is
+# rate-limited. GEMINI_API_KEY enables it; GEMINI_BASE_URL overrides the endpoint.
+DEFAULT_GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai/"
+
 # Caller's local timezone for time-aware farewells (Asia/Karachi is a fixed UTC+5).
 DEFAULT_LOCAL_TIMEZONE = "Asia/Karachi"
 
@@ -109,6 +113,10 @@ class Settings:
     groq_email_model: str = "openai/gpt-oss-20b"
     stt_language: str = "en"
 
+    # --- Optional: Google Gemini (OpenAI-compatible) chat fallback when Groq is rate-limited ---
+    gemini_api_key: str = field(default="", repr=False)
+    gemini_base_url: str = DEFAULT_GEMINI_BASE_URL
+
     # --- Fish Audio (text-to-speech) ---
     fish_api_key: str = field(default="", repr=False)
     fish_voice_id: str = "88b183bfbdda44a09ad4474712b967f4"
@@ -188,6 +196,7 @@ class Settings:
         """A secret-free summary suitable for logs."""
         bridge = "configured" if (self.pc_bridge_url and self.pc_bridge_token) else "not configured"
         instagram = "configured" if self.ig_enabled else "not configured"
+        gemini = "configured" if self.gemini_api_key else "not configured"
         return (
             f"account={self.account_id_uri} transport={self.sip_transport}:{self.sip_effective_port} "
             f"registrar={self.registrar_uri} target={self.user_sip_uri} reminder_target={self.target_sip_uri} "
@@ -197,7 +206,7 @@ class Settings:
             f"http={self.http_host}:{self.http_port} vad_silence_ms={self.vad_silence_ms} "
             f"ack={'on' if self.ack_enabled else 'off'} barge_in={'on' if self.barge_in else 'off'} "
             f"local_timezone={self.local_timezone} email_state={self.email_state_path} "
-            f"instagram={instagram}"
+            f"instagram={instagram} gemini={gemini}"
         )
 
     # ------------------------------------------------------------------ loading
@@ -254,6 +263,9 @@ class Settings:
             groq_email_api_key=groq_email_api_key,
             groq_email_model=groq_email_model,
             stt_language=_env(env, "STT_LANGUAGE", "en"),
+            gemini_api_key=_env(env, "GEMINI_API_KEY"),
+            # Unset or blank falls back to Gemini's public OpenAI-compatible endpoint.
+            gemini_base_url=_env(env, "GEMINI_BASE_URL", DEFAULT_GEMINI_BASE_URL) or DEFAULT_GEMINI_BASE_URL,
             fish_api_key=_env(env, "FISH_API_KEY"),
             fish_voice_id=_env(env, "FISH_VOICE_ID", "88b183bfbdda44a09ad4474712b967f4") or "88b183bfbdda44a09ad4474712b967f4",
             fish_model=_env(env, "FISH_MODEL", "s3-pro-free") or "s3-pro-free",
@@ -304,6 +316,8 @@ class Settings:
 
         if settings.pc_bridge_url and not settings.pc_bridge_url.lower().startswith(("http://", "https://")):
             raise ConfigError("PC_BRIDGE_URL must start with http:// or https:// (or be left empty).")
+        if not settings.gemini_base_url.lower().startswith(("http://", "https://")):
+            raise ConfigError("GEMINI_BASE_URL must start with http:// or https:// (or be left empty).")
 
         return settings
 
