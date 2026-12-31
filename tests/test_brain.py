@@ -90,8 +90,13 @@ def test_normalize_pc_command():
     assert normalize_pc_command({"action": "open_url", "target": "example.com"})[0]["target"] == "https://example.com"
     assert normalize_pc_command({"action": "open_url", "target": "javascript:alert(1)"})[0]["target"] == ""
     assert normalize_pc_command({"action": "open_url", "target": "ftp://x"})[1] is not None
-    typed = normalize_pc_command({"action": "type_text", "text": "Hello world", "target": "ignored"})
-    assert typed == ({"action": "type_text", "target": "", "text": "Hello world"}, None)
+    typed = normalize_pc_command({
+        "action": "type_text", "text": "Hello world", "target": "  freecode  app ", "submit": "true",
+    })
+    assert typed == ({"action": "type_text", "target": "freecode app", "text": "Hello world", "submit": True}, None)
+    assert normalize_pc_command({"action": "type_text", "text": "Hello world"}) == (
+        {"action": "type_text", "target": "", "text": "Hello world", "submit": False}, None,
+    )
     assert normalize_pc_command({"action": "type_text", "text": "  "})[1] is not None
     assert normalize_pc_command({"action": "press_keys", "target": "Control + Shift + T"})[0]["target"] == "ctrl+shift+t"
     assert normalize_pc_command({"action": "press_keys", "target": "Cmd + Space"})[0]["target"] == "win+space"
@@ -965,6 +970,83 @@ def test_pc_command_schema_and_prompt_document_close_tab_hibernate_sleep_and_for
     assert "Only say the bridge is not linked when" in pc_section
     assert "never claim the bridge isn't linked or isn't configured" in pc_section
     assert "timeout" in pc_section and "rejected token" in pc_section
+
+
+def test_pc_command_normalizes_type_text_target_submit_and_youtube_search():
+    assert normalize_pc_command({
+        "action": "type_text", "text": "Build me a landing page\nwith dark mode", "target": "  freecode   app ", "submit": True,
+    }) == ({
+        "action": "type_text", "target": "freecode app", "text": "Build me a landing page\nwith dark mode", "submit": True,
+    }, None)
+    for truthy in (True, "true", "YES", 1, " Enter "):
+        assert normalize_pc_command({"action": "type_text", "text": "x", "submit": truthy})[0]["submit"] is True
+    for falsy in (False, "false", "no", 0, None, "", "maybe", "submit soon"):
+        assert normalize_pc_command({"action": "type_text", "text": "x", "submit": falsy})[0]["submit"] is False
+    # An over-long or corrupted window keyword is refused instead of being sent to the laptop.
+    assert normalize_pc_command({"action": "type_text", "text": "x", "target": "w" * 81})[1] is not None
+    assert normalize_pc_command({"action": "type_text", "text": "x", "target": "bad\x07window"})[1] is not None
+    assert normalize_pc_command({"action": "type_text", "text": "x", "target": "w" * 80})[0]["target"] == "w" * 80
+
+    assert normalize_pc_command({"action": "youtube_search", "text": "  lofi   beats & jazz "}) == (
+        {"action": "youtube_search", "target": "", "text": "lofi beats & jazz"}, None,
+    )
+    assert normalize_pc_command({"action": "YOUTUBE_SEARCH", "target": "ignored", "text": "cooking"})[0]["target"] == ""
+    for bad in ("", "   ", "x" * 201, None, "bad\x07query"):
+        command, problem = normalize_pc_command({"action": "youtube_search", "text": bad})
+        assert problem is not None and command["text"] == "", bad
+    assert {"youtube_search"} <= set(PC_ACTIONS)
+
+
+def test_pc_command_schema_and_prompt_document_type_text_target_submit_and_youtube_search():
+    schema = next(tool["function"] for tool in TOOL_SCHEMAS if tool["function"]["name"] == "pc_command")
+    assert "youtube_search" in schema["parameters"]["properties"]["action"]["enum"]
+    assert "youtube_search" in schema["description"] and "type_text" in schema["description"]
+    props = schema["parameters"]["properties"]
+    assert props["submit"]["type"] == "boolean"
+    assert "type_text" in props["target"]["description"] and "window" in props["target"]["description"].lower()
+    assert "freecode" in props["target"]["description"]
+    text_help = props["text"]["description"].lower()
+    assert "type_text" in text_help and "youtube_search" in text_help and "query" in text_help
+
+    prompt = SYSTEM_PROMPT
+    pc_section = prompt[prompt.index("2. pc_command"):prompt.index("3. get_current_time")]
+    assert '"submit"' in pc_section and '"youtube_search"' in pc_section
+    typing = pc_section[pc_section.index("TYPING AND PASTING"):pc_section.index("YOUTUBE:")]
+    assert '"type_text"' in typing and "window" in typing.lower() and "submit" in typing
+    youtube = pc_section[pc_section.index("YOUTUBE:"):pc_section.index("CLOSING TABS")]
+    assert '"youtube_search"' in youtube and "ALWAYS use" in youtube
+    assert 'Do not use "open_url" or "type_text" for YouTube searches' in youtube
+
+
+async def test_pc_command_type_text_and_youtube_search_send_the_right_payloads():
+    seen = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        seen.append(body)
+        if body["action"] == "type_text":
+            return httpx.Response(200, json={
+                "ok": True, "action": "type_text", "message": 'Typed 11 characters into "freecode".',
+                "characters": 11, "window": "freecode", "submitted": True,
+            })
+        return httpx.Response(200, json={
+            "ok": True, "action": "youtube_search", "message": 'Searched YouTube for "lofi beats".',
+            "query": "lofi beats", "url": "https://www.youtube.com/results?search_query=lofi+beats",
+        })
+
+    brain = make_brain(handler, pc_bridge_url=BRIDGE_URL, pc_bridge_token="k")
+    typed = await brain.run_tool("pc_command", {
+        "action": "type_text", "target": " freecode ", "text": "hello world", "submit": "true",
+    })
+    assert typed["ok"] is True
+    assert typed["message"] == 'Typed 11 characters into "freecode".'
+    assert typed["result"]["window"] == "freecode" and typed["result"]["characters"] == 11
+    searched = await brain.run_tool("pc_command", {"action": "youtube_search", "text": "  lofi   beats "})
+    assert searched["ok"] is True and searched["result"]["query"] == "lofi beats"
+    assert seen == [
+        {"action": "type_text", "target": "freecode", "text": "hello world", "submit": True},
+        {"action": "youtube_search", "target": "", "text": "lofi beats"},
+    ]
 
 
 async def test_pc_command_reads_text_plain_responses():

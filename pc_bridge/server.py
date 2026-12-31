@@ -34,7 +34,7 @@ from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import quote_plus, urlsplit
 
 VERSION = "1.0.0"
 DEFAULT_HOST = "127.0.0.1"
@@ -54,6 +54,13 @@ MAX_TAB_MESSAGE_LENGTH = 260
 CHROME_WINDOW_CLASS = "Chrome_WidgetWin_1"
 CHROME_TAB_SEARCH_DEPTH = 8
 CHROME_TAB_SEARCH_LIMIT = 600
+# type_text accepts an optional window title keyword to focus first and pastes via the clipboard.
+MAX_WINDOW_TARGET_LENGTH = 80
+MAX_SEARCH_QUERY_LENGTH = 200
+WINDOW_FOCUS_SETTLE_SECONDS = 0.3
+CLIPBOARD_SETTLE_SECONDS = 0.12
+SUBMIT_KEY_DELAY_SECONDS = 0.05
+YOUTUBE_SEARCH_URL = "https://www.youtube.com/results?search_query="
 
 # POST here to run an action. "/" keeps existing PC_BRIDGE_URL values (for example
 # https://bridge.example.com or https://bridge.example.com/command) working unchanged.
@@ -112,7 +119,7 @@ ALLOWED_KEYS = frozenset({
 })
 
 ACTIONS = (
-    "open_app", "open_url", "type_text", "press_keys", "media", "close_tab",
+    "open_app", "open_url", "type_text", "press_keys", "media", "close_tab", "youtube_search",
     "status", "system_status", "lock", "hibernate", "sleep",
 )
 ACTION_ALIASES = {"lock_pc": "lock", "lock_workstation": "lock"}
@@ -206,8 +213,36 @@ def validate_url(raw: Any) -> str:
     return url
 
 
+def _as_bool(value: Any) -> bool:
+    """Interpret an optional JSON boolean flag such as type_text's "submit"."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value != 0
+    if isinstance(value, str):
+        return value.strip().lower() in ("1", "true", "yes", "y", "on", "enter", "submit")
+    return False
+
+
+def normalize_search_query(raw: Any, maximum: int = MAX_SEARCH_QUERY_LENGTH) -> str:
+    """Collapse whitespace and validate a search query (no control characters, bounded length)."""
+    if not isinstance(raw, str):
+        raise BridgeError("There was nothing to search for.")
+    query = " ".join(raw.split())
+    if not query:
+        raise BridgeError("There was nothing to search for.")
+    if len(query) > maximum:
+        raise BridgeError(f"That search is too long; keep it to at most {maximum} characters.")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in query):
+        raise BridgeError("That search contains characters the bridge cannot use.")
+    return query
+
+
 def normalize_command(payload: Any) -> dict:
-    """Validate a JSON action into {action, target, text}, or raise BridgeError(400)."""
+    """Validate a JSON action into {action, target, text} (plus "submit" for type_text).
+
+    Raises BridgeError(400) for invalid or unsafe commands.
+    """
     if not isinstance(payload, dict):
         raise BridgeError("Request body must be a JSON object.")
 
@@ -237,7 +272,18 @@ def normalize_command(payload: Any) -> dict:
             raise BridgeError(f"Text is too long; the bridge types at most {MAX_TEXT_LENGTH} characters.")
         if "\x00" in text:
             raise BridgeError("Text contains characters the bridge cannot type.")
-        return {"action": action, "target": "", "text": text}
+        # Optional: a keyword from the title of the window to focus before pasting.
+        window = " ".join(target.split())
+        if len(window) > MAX_WINDOW_TARGET_LENGTH:
+            raise BridgeError(
+                f"That window name is too long; use a keyword of at most {MAX_WINDOW_TARGET_LENGTH} characters."
+            )
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in window):
+            raise BridgeError("That window name contains characters the bridge cannot search for.")
+        return {"action": action, "target": window, "text": text, "submit": _as_bool(payload.get("submit"))}
+
+    if action == "youtube_search":
+        return {"action": action, "target": "", "text": normalize_search_query(text)}
 
     if action == "press_keys":
         combo = re.sub(r"\s+", "", target.lower())
@@ -426,71 +472,79 @@ def _send_media_key(media: str) -> None:
     _send_virtual_key(_WINDOWS_MEDIA_VK[media])
 
 
-def _type_text(text: str) -> None:
-    """Type Unicode text into the focused window using SendInput (no clipboard, no shell)."""
+def _set_clipboard_text(text: str) -> None:
+    """Copy Unicode text to the Windows clipboard (retrying briefly if another app holds it)."""
     import ctypes
     from ctypes import wintypes
 
     if "\x00" in text:
         raise BridgeError("Text contains characters the bridge cannot type.")
     user32 = _user32()
-    ulong_ptr = wintypes.WPARAM
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    user32.OpenClipboard.argtypes = [wintypes.HWND]
+    user32.OpenClipboard.restype = wintypes.BOOL
+    user32.EmptyClipboard.argtypes = []
+    user32.EmptyClipboard.restype = wintypes.BOOL
+    user32.SetClipboardData.argtypes = [wintypes.UINT, wintypes.HANDLE]
+    user32.SetClipboardData.restype = wintypes.HANDLE
+    user32.CloseClipboard.argtypes = []
+    user32.CloseClipboard.restype = wintypes.BOOL
+    kernel32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
+    kernel32.GlobalAlloc.restype = wintypes.HANDLE
+    kernel32.GlobalLock.argtypes = [wintypes.HANDLE]
+    kernel32.GlobalLock.restype = wintypes.LPVOID
+    kernel32.GlobalUnlock.argtypes = [wintypes.HANDLE]
+    kernel32.GlobalUnlock.restype = wintypes.BOOL
+    kernel32.GlobalFree.argtypes = [wintypes.HANDLE]
+    kernel32.GlobalFree.restype = wintypes.HANDLE
 
-    class _KEYBDINPUT(ctypes.Structure):
-        _fields_ = [
-            ("wVk", wintypes.WORD),
-            ("wScan", wintypes.WORD),
-            ("dwFlags", wintypes.DWORD),
-            ("time", wintypes.DWORD),
-            ("dwExtraInfo", ulong_ptr),
-        ]
+    cf_unicodetext = 13
+    gmem_moveable = 0x0002
+    # UTF-16 with a terminating NUL, so newlines, emoji and other special characters survive.
+    data = text.encode("utf-16-le") + b"\x00\x00"
 
-    class _MOUSEINPUT(ctypes.Structure):
-        _fields_ = [
-            ("dx", wintypes.LONG),
-            ("dy", wintypes.LONG),
-            ("mouseData", wintypes.DWORD),
-            ("dwFlags", wintypes.DWORD),
-            ("time", wintypes.DWORD),
-            ("dwExtraInfo", ulong_ptr),
-        ]
+    opened = False
+    for _ in range(10):
+        if user32.OpenClipboard(None):
+            opened = True
+            break
+        time.sleep(0.05)
+    if not opened:
+        raise BridgeError("Windows would not open the clipboard; another app may be holding it.", 500)
+    try:
+        if not user32.EmptyClipboard():
+            raise BridgeError("Windows would not clear the clipboard.", 500)
+        handle = kernel32.GlobalAlloc(gmem_moveable, len(data))
+        if not handle:
+            raise BridgeError("Windows ran out of memory while copying the text.", 500)
+        pointer = kernel32.GlobalLock(handle)
+        if not pointer:
+            kernel32.GlobalFree(handle)
+            raise BridgeError("Windows could not write the text to the clipboard.", 500)
+        try:
+            ctypes.memmove(pointer, data, len(data))
+        finally:
+            kernel32.GlobalUnlock(handle)
+        if not user32.SetClipboardData(cf_unicodetext, handle):
+            kernel32.GlobalFree(handle)
+            raise BridgeError("Windows could not put the text on the clipboard.", 500)
+        # After a successful SetClipboardData the system owns the memory; it must not be freed here.
+    finally:
+        user32.CloseClipboard()
 
-    class _HARDWAREINPUT(ctypes.Structure):
-        _fields_ = [("uMsg", wintypes.DWORD), ("wParamL", wintypes.WORD), ("wParamH", wintypes.WORD)]
 
-    class _INPUTUNION(ctypes.Union):
-        _fields_ = [("mi", _MOUSEINPUT), ("ki", _KEYBDINPUT), ("hi", _HARDWAREINPUT)]
+def _type_text(text: str) -> None:
+    """Paste text into the focused window using the clipboard and Ctrl+V.
 
-    class _INPUT(ctypes.Structure):
-        _anonymous_ = ("u",)
-        _fields_ = [("type", wintypes.DWORD), ("u", _INPUTUNION)]
-
-    user32.SendInput.argtypes = [wintypes.UINT, ctypes.POINTER(_INPUT), ctypes.c_int]
-    user32.SendInput.restype = wintypes.UINT
-    keyeventf_keyup = 0x0002
-    keyeventf_unicode = 0x0004
-    input_keyboard = 1
-
-    encoded = text.encode("utf-16-le")
-    events = []
-    for offset in range(0, len(encoded), 2):
-        scan = int.from_bytes(encoded[offset : offset + 2], "little")
-        for flags in (keyeventf_unicode, keyeventf_unicode | keyeventf_keyup):
-            event = _INPUT()
-            event.type = input_keyboard
-            event.ki = _KEYBDINPUT(wVk=0, wScan=scan, dwFlags=flags, time=0, dwExtraInfo=0)
-            events.append(event)
-
-    batch_size = 64
-    for start in range(0, len(events), batch_size):
-        chunk = events[start : start + batch_size]
-        batch = (_INPUT * len(chunk))(*chunk)
-        sent = user32.SendInput(len(chunk), batch, ctypes.sizeof(_INPUT))
-        if sent != len(chunk):
-            raise BridgeError(
-                "Windows did not accept the simulated typing; the active window may be running as administrator.",
-                500,
-            )
+    Clipboard paste is much faster and more reliable than simulated per-character keystrokes:
+    multiline prompts and special characters arrive intact and no keys are dropped. The paste
+    itself is a single allowlisted ctrl+v key press, never shell input.
+    """
+    if "\x00" in text:
+        raise BridgeError("Text contains characters the bridge cannot type.")
+    _set_clipboard_text(text)
+    time.sleep(CLIPBOARD_SETTLE_SECONDS)
+    _press_keys("ctrl+v")
 
 
 def _lock_workstation() -> None:
@@ -569,12 +623,12 @@ def _sleep_pc() -> None:
 
 # --------------------------------------------------------------------------- Chrome tabs (UI Automation)
 def _uiautomation() -> Any:
-    """Import uiautomation lazily so only close_tab needs the optional third-party package."""
+    """Import uiautomation lazily so only close_tab and window focus need the optional package."""
     try:
         import uiautomation as auto  # type: ignore[import-not-found]
     except Exception as exc:
         raise BridgeError(
-            "Closing a Chrome tab needs the uiautomation package on the laptop. "
+            "Focusing a window or closing a Chrome tab needs the uiautomation package on the laptop. "
             "Run pip install -r pc_bridge/requirements.txt and restart the bridge.",
             500,
         ) from exc
@@ -778,6 +832,194 @@ def close_chrome_tab(target: str) -> dict:
     return {"ok": True, "message": f'Closed the tab "{short}".', "tab": title, "method": "ctrl+w"}
 
 
+# --------------------------------------------------------------------------- window focus and search
+def _win32_user32() -> Any:
+    """user32 with 64-bit-safe HWND signatures for window management calls."""
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = _user32()
+    user32.IsWindowVisible.argtypes = [wintypes.HWND]
+    user32.IsWindowVisible.restype = wintypes.BOOL
+    user32.IsIconic.argtypes = [wintypes.HWND]
+    user32.IsIconic.restype = wintypes.BOOL
+    user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+    user32.ShowWindow.restype = wintypes.BOOL
+    user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+    user32.SetForegroundWindow.restype = wintypes.BOOL
+    user32.GetForegroundWindow.argtypes = []
+    user32.GetForegroundWindow.restype = wintypes.HWND
+    user32.BringWindowToTop.argtypes = [wintypes.HWND]
+    user32.BringWindowToTop.restype = wintypes.BOOL
+    user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+    user32.GetWindowTextLengthW.restype = ctypes.c_int
+    user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    user32.GetWindowTextW.restype = ctypes.c_int
+    user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.c_void_p]
+    user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+    user32.AttachThreadInput.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.BOOL]
+    user32.AttachThreadInput.restype = wintypes.BOOL
+    return user32
+
+
+def _window_handle(control: Any) -> int:
+    try:
+        return int(getattr(control, "NativeWindowHandle", 0) or 0)
+    except Exception:
+        return 0
+
+
+def _window_is_visible(control: Any) -> bool:
+    """True for a shown top-level window (a minimised window still counts as visible)."""
+    handle = _window_handle(control)
+    if handle:
+        try:
+            return bool(_win32_user32().IsWindowVisible(handle))
+        except Exception:
+            pass
+    try:
+        return not bool(control.IsOffscreen)
+    except Exception:
+        return True
+
+
+def _focused_window_title() -> str:
+    """Title of the current foreground window, or "" when it cannot be read."""
+    if sys.platform != "win32":
+        return ""
+    try:
+        import ctypes
+
+        user32 = _win32_user32()
+        handle = user32.GetForegroundWindow()
+        if not handle:
+            return ""
+        length = user32.GetWindowTextLengthW(handle)
+        if length <= 0:
+            return ""
+        buffer = ctypes.create_unicode_buffer(length + 1)
+        user32.GetWindowTextW(handle, buffer, length + 1)
+        return " ".join(buffer.value.split())
+    except Exception:
+        return ""
+
+
+def _bring_to_foreground(window: Any) -> bool:
+    """Bring a top-level window to the foreground, restoring it if it is minimised."""
+    handle = _window_handle(window)
+    user32 = None
+    if handle:
+        try:
+            user32 = _win32_user32()
+            if user32.IsIconic(handle):
+                user32.ShowWindow(handle, 9)  # SW_RESTORE
+            elif not user32.IsWindowVisible(handle):
+                user32.ShowWindow(handle, 5)  # SW_SHOW
+        except Exception:
+            user32 = None
+    set_active = getattr(window, "SetActive", None)
+    if callable(set_active):
+        try:
+            if set_active(0):
+                return True
+        except Exception:
+            pass
+    if user32 is None or not handle:
+        return False
+    try:
+        if user32.SetForegroundWindow(handle):
+            return True
+        # Windows refuses SetForegroundWindow for a background process. Attach briefly to the
+        # foreground and target input queues, bring the window to the top, then detach again.
+        import ctypes
+
+        current = ctypes.windll.kernel32.GetCurrentThreadId()
+        threads = {user32.GetWindowThreadProcessId(handle, None)}
+        foreground = user32.GetForegroundWindow()
+        if foreground:
+            threads.add(user32.GetWindowThreadProcessId(foreground, None))
+        attached: list[int] = []
+        for thread in threads:
+            if thread and thread != current and user32.AttachThreadInput(current, thread, True):
+                attached.append(thread)
+        try:
+            user32.BringWindowToTop(handle)
+            user32.SetForegroundWindow(handle)
+            return bool(user32.GetForegroundWindow() == handle)
+        finally:
+            for thread in attached:
+                user32.AttachThreadInput(current, thread, False)
+    except Exception:
+        return False
+
+
+def _window_not_found_message(target: str, titles: Any) -> str:
+    keyword = _short_tab_title(target, 40)
+    if not list(titles):
+        return f'No visible window matches "{keyword}", so I did not type anything.'
+    listing = _format_tab_list(titles)
+    return (
+        f'No visible window matches "{keyword}", so I did not type anything. '
+        f"Visible windows: {listing}" + ("" if listing.endswith(".") else ".")
+    )
+
+
+def _focus_window(target: str) -> str:
+    """Focus the first visible window whose title contains `target` (case-insensitive).
+
+    Returns the matched window's full title. Read-only until a match is found; raises
+    BridgeError(404) listing the visible windows when nothing matches.
+    """
+    _require_windows("Focusing another window")
+    keyword = " ".join(str(target or "").split())
+    if not keyword:
+        raise BridgeError('Tell me which window to focus, for example "chrome".')
+    auto = _uiautomation()
+    root = auto.GetRootControl()
+    needle = keyword.casefold()
+    titles: list[str] = []
+    for control in _control_children(root):
+        if _control_type(control) != "WindowControl":
+            continue
+        title = _control_name(control)
+        if not title or title in titles or not _window_is_visible(control):
+            continue
+        titles.append(title)
+        if needle in title.casefold():
+            if not _bring_to_foreground(control):
+                raise BridgeError(
+                    f'Found the window "{_short_tab_title(title)}" but Windows would not bring it to the front.',
+                    500,
+                )
+            return title
+    raise BridgeError(_window_not_found_message(keyword, titles), 404)
+
+
+def _open_url_in_chrome(url: str) -> None:
+    """Open `url` in Google Chrome (starting Chrome or a new tab as needed), else the default browser."""
+    safe_url = validate_url(url)
+    try:
+        command = _resolve_app_command("chrome")
+    except BridgeError:
+        # Chrome is not installed here; the default browser still opens the search results.
+        _open_url(safe_url)
+        return
+    _run_detached([*command, safe_url])
+
+
+def search_youtube(query: Any) -> dict:
+    """Open YouTube search results for `query` directly, without typing into a search box."""
+    cleaned = normalize_search_query(query)
+    url = YOUTUBE_SEARCH_URL + quote_plus(cleaned)
+    _open_url_in_chrome(url)
+    return {
+        "ok": True,
+        "message": f'Searched YouTube for "{cleaned}".',
+        "query": cleaned,
+        "url": url,
+    }
+
+
 def _battery_status() -> dict | None:
     if sys.platform != "win32":
         return None
@@ -960,8 +1202,29 @@ def _do_open_url(command: dict) -> dict:
 
 
 def _do_type_text(command: dict) -> dict:
-    _type_text(command["text"])
-    return {"ok": True, "message": "Typed the text."}
+    text = command["text"]
+    target = command.get("target") or ""
+    window = ""
+    if target:
+        # Focus the named window first, then give Windows a moment to hand over the keyboard.
+        window = _focus_window(target)
+        time.sleep(WINDOW_FOCUS_SETTLE_SECONDS)
+    _type_text(text)
+    submitted = bool(command.get("submit"))
+    if submitted:
+        time.sleep(SUBMIT_KEY_DELAY_SECONDS)
+        _press_keys("enter")
+    typed_window = window or _focused_window_title()
+    count = len(text)
+    message = f"Typed {count} characters"
+    if typed_window:
+        message += f' into "{_short_tab_title(typed_window)}"'
+    if submitted:
+        message += " and pressed Enter"
+    result = {"ok": True, "message": message + ".", "characters": count, "submitted": submitted}
+    if typed_window:
+        result["window"] = typed_window
+    return result
 
 
 def _do_press_keys(command: dict) -> dict:
@@ -993,6 +1256,10 @@ def _do_close_tab(command: dict) -> dict:
     return close_chrome_tab(command["target"])
 
 
+def _do_youtube_search(command: dict) -> dict:
+    return search_youtube(command["text"])
+
+
 def _do_hibernate(command: dict) -> dict:
     _hibernate_pc()
     return {"ok": True, "message": "Hibernating the laptop."}
@@ -1011,6 +1278,7 @@ _DEFAULT_HANDLERS: dict[str, ActionHandler] = {
     "press_keys": _do_press_keys,
     "media": _do_media,
     "close_tab": _do_close_tab,
+    "youtube_search": _do_youtube_search,
     "status": _do_status,
     "system_status": _do_system_status,
     "lock": _do_lock,

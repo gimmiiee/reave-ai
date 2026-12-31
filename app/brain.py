@@ -67,12 +67,15 @@ WEATHER_CODES = {
 }
 
 PC_ACTIONS = (
-    "open_app", "open_url", "type_text", "press_keys", "media", "close_tab",
+    "open_app", "open_url", "type_text", "press_keys", "media", "close_tab", "youtube_search",
     "status", "system_status", "lock", "hibernate", "sleep",
 )
 # close_tab searches for a case-insensitive substring of a Chrome tab title instead of pressing
-# ctrl+w blindly. Keep this in line with MAX_TAB_TARGET_LENGTH in pc_bridge/server.py.
+# ctrl+w blindly. Keep these in line with MAX_TAB_TARGET_LENGTH, MAX_WINDOW_TARGET_LENGTH and
+# MAX_SEARCH_QUERY_LENGTH in pc_bridge/server.py.
 MAX_TAB_TARGET_LENGTH = 200
+MAX_WINDOW_TARGET_LENGTH = 80
+MAX_SEARCH_QUERY_LENGTH = 200
 PC_APP_ALIASES = {
     "google chrome": "chrome", "chrome browser": "chrome",
     "mozilla thunderbird": "thunderbird", "mail": "thunderbird",
@@ -124,7 +127,9 @@ TOOLS - USE THEM WHENEVER THEY APPLY
    - When the caller does not name a place, use Islamabad, Pakistan. After the tool result, answer in one or two sentences and include the temperature and the condition; mention humidity or wind only when useful.
 2. pc_command
    - Use this to act on the caller's Windows laptop: opening apps or websites, typing text, pressing keys, media controls, closing a Chrome tab, checking whether the laptop bridge is online, checking battery, CPU, RAM or local time, hibernating or sleeping the laptop, or locking the PC. Always call the tool; never claim to have done something without calling it.
-   - Actions: "open_app" (supported targets: chrome, thunderbird, notepad, calculator, explorer, terminal, vscode), "open_url" (full URL including http:// or https://), "type_text" (put the exact text in "text"), "press_keys" (target must be an allowlisted combo such as "ctrl+l", "alt+tab", "ctrl+shift+t", "enter" or "win+d"; never "win+r"), "media" (target: play_pause, next, previous, volume_up, volume_down, mute), "close_tab" (target: a word or phrase from the Chrome tab title, for example "chatgpt" or "youtube"), "status" (check whether the bridge is online), "system_status" (check battery, CPU, RAM and local time), "lock" (lock the laptop), "hibernate" (hibernate the laptop), "sleep" (put the laptop to sleep). Leave unused fields as empty strings.
+   - Actions: "open_app" (supported targets: chrome, thunderbird, notepad, calculator, explorer, terminal, vscode), "open_url" (full URL including http:// or https://), "type_text" ("text": the exact text or prompt to paste; optional "target": a keyword from the title of the window to focus first, for example "freecode", "chrome" or "notepad"; optional "submit": true to press Enter after pasting), "youtube_search" ("text": the search query; opens YouTube search results directly in Chrome), "press_keys" (target must be an allowlisted combo such as "ctrl+l", "alt+tab", "ctrl+shift+t", "enter" or "win+d"; never "win+r"), "media" (target: play_pause, next, previous, volume_up, volume_down, mute), "close_tab" (target: a word or phrase from the Chrome tab title, for example "chatgpt" or "youtube"), "status" (check whether the bridge is online), "system_status" (check battery, CPU, RAM and local time), "lock" (lock the laptop), "hibernate" (hibernate the laptop), "sleep" (put the laptop to sleep). Leave unused fields as empty strings; "submit" is true or false.
+   - TYPING AND PASTING: when the caller asks you to write, type or paste text or a prompt into an app or window, use "type_text" with the exact content in "text". If the caller names the app or window (for example "type this into freecode" or "paste this into Notepad"), put a short keyword from its window title in "target" so it is brought to the front first; leave "target" empty to paste into whatever window is already in front. The text is pasted in one block, so multiline prompts and special characters are fine. Set "submit" to true only when the caller wants the text sent, run or submitted right away (for example "type this and press Enter" or "write this prompt and send it"); otherwise leave "submit" false so the caller can review it first. If type_text reports that no window matched, tell the caller plainly which window was not found and what windows are visible; never claim the text was typed.
+   - YOUTUBE: when the caller asks to search or look something up on YouTube (for example "search YouTube for lofi beats" or "find cooking videos on YouTube"), ALWAYS use "youtube_search" with the query in "text"; it opens the YouTube results page directly in Chrome. Do not use "open_url" or "type_text" for YouTube searches. After it succeeds, say briefly that you searched YouTube for the query.
    - CLOSING TABS: when the caller asks to close a specific named tab, such as "close the ChatGPT tab", ALWAYS use "close_tab" with a keyword from that tab's title. NEVER use "press_keys" with "ctrl+w" to close a named tab: Ctrl+W closes whatever tab happens to be active, not necessarily the one the caller named. Use "press_keys" with "ctrl+w" only when the caller asks to close the current or active tab. If close_tab reports that no tab matched, tell the caller plainly that no such tab is open and name the visible tabs it lists; never fall back to Ctrl+W. If close_tab is unavailable or unsupported on the laptop, say honestly that you can only close the currently active tab and cannot close a different tab by name.
    - For "system_status", report battery, CPU and RAM briefly; if a value is unavailable, say so plainly.
    - Only say the bridge is not linked when the tool's error literally says the local PC bridge isn't linked (its URL or token is missing from the settings). In that one case reply briefly, for example: "The local PC bridge isn't linked yet, sir. Add its URL and token in the settings and I shall take command of the laptop." For every other failure, such as a timeout, an unreachable laptop, a rejected token or a command the bridge could not carry out, never claim the bridge isn't linked or isn't configured: say plainly in one sentence what actually failed, using the error the tool returned.
@@ -186,7 +191,7 @@ TOOL_SCHEMAS = [
         "type": "function",
         "function": {
             "name": "pc_command",
-            "description": "Send a command to the caller's Windows laptop through the Local PC Bridge. Use for opening apps or URLs, typing text, pressing allowlisted keys, media controls, closing a specific Google Chrome tab by title (close_tab), checking bridge or system status (battery, CPU, RAM, time), locking the PC, or hibernate and sleep actions for the laptop. To close a named tab always use close_tab; never use press_keys with ctrl+w for a named tab, because ctrl+w only closes the currently active tab.",
+            "description": "Send a command to the caller's Windows laptop through the Local PC Bridge. Use for opening apps or URLs, typing or pasting text or prompts into any window (type_text, with an optional window-title keyword to focus and an optional Enter to submit), pressing allowlisted keys, media controls, searching YouTube (youtube_search), closing a specific Google Chrome tab by title (close_tab), checking bridge or system status (battery, CPU, RAM, time), locking the PC, or hibernate and sleep actions for the laptop. Use youtube_search for YouTube searches and type_text to write or paste text into any desktop app such as freecode, Chrome or Notepad. To close a named tab always use close_tab; never use press_keys with ctrl+w for a named tab, because ctrl+w only closes the currently active tab.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -197,11 +202,15 @@ TOOL_SCHEMAS = [
                     },
                     "target": {
                         "type": "string",
-                        "description": "App name, full URL, allowlisted key combination, media command, or for close_tab a case-insensitive word or phrase from the Google Chrome tab title (for example \"chatgpt\"). For press_keys, \"ctrl+w\" closes only the currently active tab and must never be used for a named tab. Empty for type_text, status, system_status, lock, hibernate and sleep.",
+                        "description": "App name, full URL, allowlisted key combination, media command, for close_tab a case-insensitive word or phrase from the Google Chrome tab title (for example \"chatgpt\"), or for type_text an optional case-insensitive keyword from the title of the window to focus before pasting (for example \"freecode\", \"chrome\", \"youtube\" or \"notepad\"). For press_keys, \"ctrl+w\" closes only the currently active tab and must never be used for a named tab. Empty for youtube_search, status, system_status, lock, hibernate and sleep.",
                     },
                     "text": {
                         "type": "string",
-                        "description": "Exact text to type for type_text. Empty for other actions.",
+                        "description": "For type_text, the exact text or prompt to paste (multiline text and special characters are fine). For youtube_search, the search query. Empty for other actions.",
+                    },
+                    "submit": {
+                        "type": "boolean",
+                        "description": "For type_text only: true presses Enter after pasting (to send or run the prompt), false only pastes. Optional, defaults to false.",
                     },
                 },
                 "required": ["action"],
@@ -401,6 +410,17 @@ def _round(value: float | None) -> float | int | None:
     return int(rounded) if abs(rounded - round(rounded)) < 0.05 else rounded
 
 
+def _as_flag(value: object) -> bool:
+    """Interpret an optional boolean argument such as type_text's "submit"."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value != 0
+    if isinstance(value, str):
+        return value.strip().lower() in ("1", "true", "yes", "y", "on", "enter", "submit")
+    return False
+
+
 def normalize_pc_command(args: dict) -> tuple[dict, str | None]:
     """Validate and normalise pc_command arguments. Returns (command, error_message)."""
     action = str(args.get("action") or "").strip().lower()
@@ -435,7 +455,23 @@ def normalize_pc_command(args: dict) -> tuple[dict, str | None]:
     if action == "type_text":
         if not text.strip():
             return {"action": action, "target": "", "text": ""}, "There was nothing to type, sir."
-        return {"action": action, "target": "", "text": text[:3000]}, None
+        # Optional: a keyword from the title of the window to focus before pasting.
+        window = " ".join(target.split())
+        if len(window) > MAX_WINDOW_TARGET_LENGTH:
+            return {"action": action, "target": "", "text": ""}, "That window name is too long, sir; give me a short keyword from its title."
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in window):
+            return {"action": action, "target": "", "text": ""}, "That window name contains characters I cannot search for, sir."
+        return {"action": action, "target": window, "text": text[:3000], "submit": _as_flag(args.get("submit"))}, None
+
+    if action == "youtube_search":
+        query = " ".join(text.split())
+        if not query:
+            return {"action": action, "target": "", "text": ""}, "There was nothing to search for on YouTube, sir."
+        if len(query) > MAX_SEARCH_QUERY_LENGTH:
+            return {"action": action, "target": "", "text": ""}, "That YouTube search is too long, sir; keep it short."
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in query):
+            return {"action": action, "target": "", "text": ""}, "That YouTube search contains characters I cannot use, sir."
+        return {"action": action, "target": "", "text": query}, None
 
     if action == "press_keys":
         target = re.sub(r"\s+", "", target.lower()).replace("command", "win").replace("cmd", "win").replace("control", "ctrl")

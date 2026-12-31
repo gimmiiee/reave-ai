@@ -9,13 +9,13 @@ only and requires `Authorization: Bearer <PC_BRIDGE_TOKEN>` on every request.
 ## Requirements
 
 - Windows 10 or 11 with Python 3.10+ (from [python.org](https://www.python.org/downloads/windows/), with "Add python.exe to PATH" ticked).
-- One optional package for `close_tab` (Chrome tab lookup through Windows UI Automation):
+- One optional package for `close_tab` and for `type_text`'s optional `target` window focus (Chrome tabs and top-level windows through Windows UI Automation):
 
   ```powershell
   pip install -r pc_bridge/requirements.txt
   ```
 
-  Everything else uses only the standard library and the bridge still starts without it; `close_tab` replies with a clear install hint until `uiautomation` is installed.
+  Everything else (including `type_text` without a `target` and `youtube_search`) uses only the standard library and the bridge still starts without it; `close_tab` and `type_text` with a `target` reply with a clear install hint until `uiautomation` is installed.
 
 ## 1. Create a token
 
@@ -90,7 +90,8 @@ All requests need `Authorization: Bearer <PC_BRIDGE_TOKEN>`.
 | --- | --- | --- | --- |
 | `open_app` | `chrome`, `thunderbird`, `notepad`, `calculator`, `explorer`, `terminal`, `vscode` | `""` | Launches the allowlisted app |
 | `open_url` | full `http://` or `https://` URL | `""` | Opens it in the default browser |
-| `type_text` | `""` | exact text (max 3000 chars) | Types Unicode text into the focused window |
+| `type_text` | optional keyword from the window title to focus first, e.g. `freecode`, `chrome`, `notepad` (case-insensitive substring, max 80 chars) | exact text or prompt to paste (max 3000 chars) | Brings the matching visible window to the front (waiting 0.3 s for it to take focus), copies the text to the Windows clipboard and sends `ctrl+v`. Optional `"submit": true` presses `Enter` afterwards. Returns `characters`, `window` and `submitted`; if no window matches, nothing is typed and the response lists the visible windows |
+| `youtube_search` | `""` | search query (max 200 chars) | Opens `https://www.youtube.com/results?search_query=...` directly in Chrome (reusing Chrome or a new tab, falling back to the default browser if Chrome is not installed) so YouTube loads the results without typing into a search box. Returns the exact query and URL |
 | `press_keys` | an allowlisted combo such as `ctrl+l`, `alt+tab`, `ctrl+shift+t`, `enter`, `win+d`, `alt+f4` | `""` | Presses the keys |
 | `media` | `play_pause`, `next`, `previous`, `volume_up`, `volume_down`, `mute` | `""` | Sends the media/volume key |
 | `close_tab` | a word or phrase from a Google Chrome tab title, e.g. `chatgpt` (case-insensitive substring, max 200 chars) | `""` | Closes exactly that Chrome tab: invokes the tab's own Close button, or selects and verifies it before sending `ctrl+w`. If no tab matches, `ctrl+w` is **not** pressed and the response lists the visible tab titles |
@@ -126,8 +127,8 @@ Example `system_status` response:
 
 - **Loopback only.** The server binds `127.0.0.1:8765`; never port-forward it directly. Use an HTTPS tunnel for remote access.
 - **Bearer token on everything.** Missing, malformed or wrong tokens get 401 before routing. The token is compared in constant time and never logged.
-- **No shell action.** There is no endpoint to run a command. Apps come from a fixed table, URLs must be `http`/`https`, key combinations are a fixed allowlist (the Run-dialog shortcut `win+r` is deliberately excluded), and no request text is ever passed to a shell. `hibernate` runs `shutdown.exe /h` with that fixed argument only. `close_tab` uses the requested keyword only to match a Chrome tab title through UI Automation; if nothing matches, nothing is clicked or pressed and `ctrl+w` is never sent.
-- **Typing goes to the focused window.** `type_text` uses the Windows `SendInput` API (Unicode keystrokes, no clipboard). If the focused window runs as administrator, Windows may block simulated input; run the bridge at the same privilege level as the apps you want to control (normally a standard, non-elevated user).
+- **No shell action.** There is no endpoint to run a command. Apps come from a fixed table, URLs must be `http`/`https`, key combinations are a fixed allowlist (the Run-dialog shortcut `win+r` is deliberately excluded), and no request text is ever passed to a shell. `hibernate` runs `shutdown.exe /h` with that fixed argument only. `close_tab` uses the requested keyword only to match a Chrome tab title through UI Automation; if nothing matches, nothing is clicked or pressed and `ctrl+w` is never sent. `type_text`'s optional `target` is used only for a case-insensitive match against visible window titles before focusing that window, and `youtube_search` only ever opens a fixed `https://www.youtube.com/results` address with the encoded query.
+- **Typing goes through the clipboard.** `type_text` copies the text to the Windows clipboard and sends one allowlisted `ctrl+v` (plus `Enter` only when `"submit": true`). Pasting is fast and keeps multiline prompts and special characters intact. This replaces the current clipboard contents. If a window runs as administrator while the bridge does not, Windows may block the paste; run the bridge at the same privilege level as the apps you want to control (normally a standard, non-elevated user).
 - **Interactive session required.** Run the bridge from your logged-in desktop session, not as a Windows Service, so apps, typing and locking work. Inputs are capped at 32 KB per request, 3000 characters of text and 800 characters per URL.
 
 ## Start automatically at logon (optional)

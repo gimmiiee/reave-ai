@@ -195,13 +195,27 @@ def test_normalize_open_url_requires_http_or_https():
 
 
 def test_normalize_type_text_enforces_length_and_content():
-    assert bridge.normalize_command({"action": "type_text", "text": "Hello world", "target": "ignored"}) == {
-        "action": "type_text", "target": "", "text": "Hello world",
+    assert bridge.normalize_command({"action": "type_text", "text": "Hello world"}) == {
+        "action": "type_text", "target": "", "text": "Hello world", "submit": False,
     }
+    # Optional target = keyword of the window to focus first; optional submit = press Enter after.
+    assert bridge.normalize_command({
+        "action": "type_text", "text": "Build me a page\nwith dark mode", "target": "  freecode   app ", "submit": True,
+    }) == {
+        "action": "type_text", "target": "freecode app", "text": "Build me a page\nwith dark mode", "submit": True,
+    }
+    for truthy in (True, "true", "YES", 1, " Enter "):
+        assert bridge.normalize_command({"action": "type_text", "text": "x", "submit": truthy})["submit"] is True
+    for falsy in (False, "false", "no", 0, None, "", "maybe"):
+        assert bridge.normalize_command({"action": "type_text", "text": "x", "submit": falsy})["submit"] is False
     assert bridge.normalize_command({"action": "type_text", "text": "x" * 3000})["text"] == "x" * 3000
     for bad in ("", "   ", "x" * 3001, "bad\x00text", None, 42):
         with pytest.raises(bridge.BridgeError):
             bridge.normalize_command({"action": "type_text", "text": bad})
+    for bad_target in ("w" * (bridge.MAX_WINDOW_TARGET_LENGTH + 1), "bad\x07window"):
+        with pytest.raises(bridge.BridgeError) as excinfo:
+            bridge.normalize_command({"action": "type_text", "text": "hi", "target": bad_target})
+        assert excinfo.value.status == 400
 
 
 def test_normalize_press_keys_only_accepts_the_allowlist():
@@ -335,10 +349,14 @@ def test_execute_command_default_handlers_are_wired_to_windows_helpers(monkeypat
     monkeypatch.setattr(bridge, "_press_keys", record("keys"))
     monkeypatch.setattr(bridge, "_send_media_key", record("media"))
     monkeypatch.setattr(bridge, "_lock_workstation", record("lock"))
+    monkeypatch.setattr(bridge, "_focused_window_title", lambda: "")
 
     assert bridge.execute_command({"action": "open_app", "target": "notepad"})["message"] == "Opened Notepad."
     assert bridge.execute_command({"action": "open_url", "target": "https://example.com"})["message"].startswith("Opened")
-    assert bridge.execute_command({"action": "type_text", "text": "hello"})["message"] == "Typed the text."
+    assert bridge.execute_command({"action": "type_text", "text": "hello"}) == {
+        "ok": True, "action": "type_text", "message": "Typed 5 characters.",
+        "characters": 5, "submitted": False,
+    }
     assert bridge.execute_command({"action": "press_keys", "target": "ctrl+l"})["message"] == "Pressed ctrl+l."
     assert bridge.execute_command({"action": "media", "target": "mute"})["message"] == "Toggled mute."
     assert bridge.execute_command({"action": "lock"})["message"] == "Locked the laptop."
@@ -763,6 +781,7 @@ def test_end_to_end_action_validation_and_dispatch_over_http(monkeypatch):
 
     monkeypatch.setattr(bridge, "_launch_app", fake_launch)
     monkeypatch.setattr(bridge, "_type_text", fake_type)
+    monkeypatch.setattr(bridge, "_focused_window_title", lambda: "")
     monkeypatch.setattr(bridge, "_lock_workstation", lambda: recorded.append(("lock",)))
     monkeypatch.setattr(bridge, "collect_system_status", lambda: {"platform": "win32", "local_time": "2026-12-30T21:30:00+05:00"})
     monkeypatch.setattr(bridge, "format_status_message", lambda status: "local time 9:30 PM.")
@@ -771,7 +790,10 @@ def test_end_to_end_action_validation_and_dispatch_over_http(monkeypatch):
         status, _, payload = call(port, "POST", "/action", token=TOKEN, body={"action": "open_app", "target": "Notepad"})
         assert status == 200 and payload == {"ok": True, "action": "open_app", "message": "Opened Notepad."}
         status, _, payload = call(port, "POST", "/action", token=TOKEN, body={"action": "type_text", "text": "hello sir"})
-        assert status == 200 and payload == {"ok": True, "action": "type_text", "message": "Typed the text."}
+        assert status == 200 and payload == {
+            "ok": True, "action": "type_text", "message": "Typed 9 characters.",
+            "characters": 9, "submitted": False,
+        }
         status, _, payload = call(port, "POST", "/action", token=TOKEN, body={"action": "lock_pc"})
         assert status == 200 and payload == {"ok": True, "action": "lock", "message": "Locked the laptop."}
         status, _, payload = call(port, "POST", "/action", token=TOKEN, body={"action": "system_status"})
@@ -1219,3 +1241,249 @@ def test_end_to_end_close_tab_hibernate_and_sleep_over_http(monkeypatch):
         assert status == 200 and payload == {"ok": True, "action": "hibernate", "message": "Hibernating the laptop."}
         status, _, payload = call(port, "POST", "/action", token=TOKEN, body={"action": "sleep"})
         assert status == 200 and payload == {"ok": True, "action": "sleep", "message": "Putting the laptop to sleep."}
+
+
+# --------------------------------------------------------------------------- type_text paste / window focus / youtube_search
+def fake_window(title, *, visible=True, active=True, handle=0, type_name="WindowControl"):
+    """Minimal stand-in for a top-level UI Automation window control."""
+    control = FakeControl(type_name, title)
+    control.IsOffscreen = not visible
+    control.NativeWindowHandle = handle
+    control.activated = 0
+
+    def set_active(waitTime=0.2):
+        control.activated += 1
+        return active
+
+    control.SetActive = set_active
+    return control
+
+
+def test_type_text_pastes_through_the_clipboard_and_reports_characters_and_window(monkeypatch):
+    copied = []
+    keys = []
+    sleeps = []
+    monkeypatch.setattr(bridge, "_set_clipboard_text", lambda text: copied.append(text))
+    monkeypatch.setattr(bridge, "_press_keys", lambda combo: keys.append(combo))
+    monkeypatch.setattr(bridge.time, "sleep", lambda seconds: sleeps.append(seconds))
+
+    # One clipboard copy plus a single allowlisted ctrl+v; no per-character keystrokes.
+    payload = "Line one\nLine two with emoji \u2603 and \"quotes\""
+    bridge._type_text(payload)
+    assert copied == [payload]
+    assert keys == ["ctrl+v"]
+    assert sleeps == [bridge.CLIPBOARD_SETTLE_SECONDS]
+
+    # A NUL character is refused before the clipboard is touched.
+    copied.clear()
+    with pytest.raises(bridge.BridgeError) as excinfo:
+        bridge._type_text("bad\x00text")
+    assert excinfo.value.status == 400 and copied == [] and keys == ["ctrl+v"]
+
+    # Without a target nothing is focused; the foreground window title is reported.
+    monkeypatch.setattr(bridge, "_focused_window_title", lambda: "Untitled - Notepad")
+    typed = bridge.execute_command({"action": "type_text", "text": "hello sir"})
+    assert typed == {
+        "ok": True, "action": "type_text", "message": 'Typed 9 characters into "Untitled - Notepad".',
+        "characters": 9, "submitted": False, "window": "Untitled - Notepad",
+    }
+    assert keys == ["ctrl+v", "ctrl+v"] and len(copied) == 1
+
+    # When the foreground window title cannot be read, the count is still reported.
+    monkeypatch.setattr(bridge, "_focused_window_title", lambda: "")
+    bare = bridge.execute_command({"action": "type_text", "text": "abc"})
+    assert bare == {
+        "ok": True, "action": "type_text", "message": "Typed 3 characters.",
+        "characters": 3, "submitted": False,
+    }
+
+
+def test_focused_window_title_is_empty_off_windows(monkeypatch):
+    monkeypatch.setattr(bridge.sys, "platform", "linux")
+    assert bridge._focused_window_title() == ""
+
+
+def test_type_text_focuses_the_matching_window_then_pastes_and_optionally_submits(monkeypatch):
+    events = []
+    notepad = fake_window("Untitled - Notepad")
+    freecode = fake_window("freecode - agent workspace")
+    taskbar = fake_window("Taskbar", type_name="PaneControl")
+    hidden = fake_window("freecode hidden window", visible=False)
+    auto = fake_auto(taskbar, notepad, hidden, freecode)
+    monkeypatch.setattr(bridge, "_require_windows", lambda what: None)
+    monkeypatch.setattr(bridge, "_uiautomation", lambda: auto)
+    monkeypatch.setattr(bridge, "_set_clipboard_text", lambda text: events.append(("copy", text)))
+    monkeypatch.setattr(bridge, "_press_keys", lambda combo: events.append(("press", combo)))
+    monkeypatch.setattr(bridge.time, "sleep", lambda seconds: events.append(("sleep", seconds)))
+    monkeypatch.setattr(bridge, "_focused_window_title", lambda: "should not be needed")
+
+    text = "Build me a landing page\nwith dark mode"
+    result = bridge.execute_command({"action": "type_text", "target": "  FREEcode ", "text": text, "submit": True})
+    assert result == {
+        "ok": True, "action": "type_text",
+        "message": f'Typed {len(text)} characters into "freecode - agent workspace" and pressed Enter.',
+        "characters": len(text), "submitted": True, "window": "freecode - agent workspace",
+    }
+    # Only the matching visible window is activated; it gets 0.3 s, then one paste and Enter.
+    assert freecode.activated == 1 and notepad.activated == 0 and hidden.activated == 0
+    assert events == [
+        ("sleep", bridge.WINDOW_FOCUS_SETTLE_SECONDS),
+        ("copy", text),
+        ("sleep", bridge.CLIPBOARD_SETTLE_SECONDS),
+        ("press", "ctrl+v"),
+        ("sleep", bridge.SUBMIT_KEY_DELAY_SECONDS),
+        ("press", "enter"),
+    ]
+
+    # submit defaults to false, so Enter is not pressed unless asked.
+    events.clear()
+    result = bridge.execute_command({"action": "type_text", "target": "notepad", "text": "draft"})
+    assert result == {
+        "ok": True, "action": "type_text", "message": 'Typed 5 characters into "Untitled - Notepad".',
+        "characters": 5, "submitted": False, "window": "Untitled - Notepad",
+    }
+    assert notepad.activated == 1 and ("press", "enter") not in events
+    assert events[-1] == ("press", "ctrl+v")
+
+
+def test_type_text_fails_cleanly_when_the_target_or_focused_window_is_missing(monkeypatch):
+    events = []
+    notepad = fake_window("Untitled - Notepad")
+    hidden = fake_window("freecode", visible=False, handle=0)
+    auto = fake_auto(fake_window("Taskbar", type_name="PaneControl"), notepad, hidden)
+    monkeypatch.setattr(bridge, "_require_windows", lambda what: None)
+    monkeypatch.setattr(bridge, "_uiautomation", lambda: auto)
+    monkeypatch.setattr(bridge, "_set_clipboard_text", lambda text: events.append(("copy", text)))
+    monkeypatch.setattr(bridge, "_press_keys", lambda combo: events.append(("press", combo)))
+
+    with pytest.raises(bridge.BridgeError) as excinfo:
+        bridge.execute_command({"action": "type_text", "target": "freecode", "text": "hello"})
+    assert excinfo.value.status == 404
+    message = excinfo.value.message
+    assert message.startswith('No visible window matches "freecode", so I did not type anything.')
+    # Only real visible windows are listed (not the taskbar or the hidden window); nothing is typed.
+    assert "Untitled - Notepad" in message and "hidden" not in message and "Taskbar" not in message
+    assert events == [] and hidden.activated == 0
+
+    # When Windows refuses to bring the matched window to the front, nothing is typed either.
+    stubborn = fake_window("freecode", active=False)
+    monkeypatch.setattr(bridge, "_uiautomation", lambda: fake_auto(notepad, stubborn))
+    with pytest.raises(bridge.BridgeError) as excinfo:
+        bridge.execute_command({"action": "type_text", "target": "freecode", "text": "hello"})
+    assert excinfo.value.status == 500 and "would not bring it to the front" in excinfo.value.message
+    assert stubborn.activated == 1 and events == []
+
+    # No visible windows at all.
+    monkeypatch.setattr(bridge, "_uiautomation", lambda: fake_auto())
+    with pytest.raises(bridge.BridgeError) as excinfo:
+        bridge.execute_command({"action": "type_text", "target": "notepad", "text": "hello"})
+    assert excinfo.value.message == 'No visible window matches "notepad", so I did not type anything.'
+    assert events == []
+
+
+def test_youtube_search_opens_encoded_results_in_chrome_or_the_default_browser(monkeypatch):
+    launches = []
+    monkeypatch.setattr(
+        bridge, "_resolve_app_command",
+        lambda app: launches.append(("chrome", app)) or ["C:/Program Files/Google/Chrome/Application/chrome.exe"],
+    )
+    monkeypatch.setattr(bridge, "_run_detached", lambda args, **kwargs: launches.append(("run", list(args), kwargs)))
+
+    result = bridge.execute_command({"action": "youtube_search", "text": "  lofi   beats & jazz "})
+    url = "https://www.youtube.com/results?search_query=lofi+beats+%26+jazz"
+    assert result == {
+        "ok": True, "action": "youtube_search", "message": 'Searched YouTube for "lofi beats & jazz".',
+        "query": "lofi beats & jazz", "url": url,
+    }
+    assert launches == [
+        ("chrome", "chrome"),
+        ("run", ["C:/Program Files/Google/Chrome/Application/chrome.exe", url], {}),
+    ]
+
+    # Non-ASCII queries are UTF-8 percent-encoded so YouTube receives them intact.
+    result = bridge.execute_command({"action": "youtube_search", "text": "caf\u00e9 \u0917\u093e\u0928\u093e"})
+    assert result["url"] == "https://www.youtube.com/results?search_query=caf%C3%A9+%E0%A4%97%E0%A4%BE%E0%A4%A8%E0%A4%BE"
+
+    # When Chrome is not installed the default browser opens the same results URL.
+    def no_chrome(app):
+        raise bridge.BridgeError("Could not find Chrome on this laptop.", 400)
+
+    opened = []
+    monkeypatch.setattr(bridge, "_resolve_app_command", no_chrome)
+    monkeypatch.setattr(bridge, "_open_url", lambda url: opened.append(url))
+    result = bridge.execute_command({"action": "youtube_search", "text": "python tutorial"})
+    assert opened == ["https://www.youtube.com/results?search_query=python+tutorial"]
+    assert result["ok"] is True and result["query"] == "python tutorial"
+
+
+def test_youtube_search_rejects_empty_long_and_control_queries():
+    assert bridge.normalize_command({"action": "youtube_search", "text": "  lofi   beats "}) == {
+        "action": "youtube_search", "target": "", "text": "lofi beats",
+    }
+    assert "youtube_search" in bridge.ACTIONS
+    for bad in ("", "   ", "x" * (bridge.MAX_SEARCH_QUERY_LENGTH + 1), "bad\x07query", None, 42):
+        with pytest.raises(bridge.BridgeError) as excinfo:
+            bridge.normalize_command({"action": "youtube_search", "text": bad})
+        assert excinfo.value.status == 400 and excinfo.value.message
+
+
+def test_end_to_end_type_text_and_youtube_search_over_http(monkeypatch):
+    events = []
+    monkeypatch.setattr(bridge, "_require_windows", lambda what: None)
+    notepad = fake_window("Untitled - Notepad")
+    freecode = fake_window("freecode")
+    monkeypatch.setattr(bridge, "_uiautomation", lambda: fake_auto(notepad, freecode))
+    monkeypatch.setattr(bridge, "_set_clipboard_text", lambda text: events.append(("copy", text)))
+    monkeypatch.setattr(bridge, "_press_keys", lambda combo: events.append(("press", combo)))
+    monkeypatch.setattr(bridge.time, "sleep", lambda seconds: events.append(("sleep", seconds)))
+    monkeypatch.setattr(
+        bridge, "_resolve_app_command",
+        lambda app: events.append(("resolve", app)) or ["C:/chrome.exe"],
+    )
+    monkeypatch.setattr(bridge, "_run_detached", lambda args, **kwargs: events.append(("run", list(args), kwargs)))
+
+    with running_bridge(executor=bridge.execute_command) as (port, _calls):
+        status, _, payload = call(port, "POST", "/action", token=TOKEN, body={
+            "action": "type_text", "target": "freecode", "text": "fix the bug", "submit": True,
+        })
+        assert status == 200
+        assert payload == {
+            "ok": True, "action": "type_text", "message": 'Typed 11 characters into "freecode" and pressed Enter.',
+            "characters": 11, "submitted": True, "window": "freecode",
+        }
+        assert freecode.activated == 1 and notepad.activated == 0
+
+        # No such window: ok=false with a clear message and nothing typed.
+        status, _, payload = call(port, "POST", "/action", token=TOKEN, body={
+            "action": "type_text", "target": "spotify", "text": "hello",
+        })
+        assert status == 404 and payload["ok"] is False
+        assert 'No visible window matches "spotify", so I did not type anything.' in payload["error"]
+        assert "Untitled - Notepad, freecode" in payload["error"]
+        assert payload["message"] == payload["error"]
+
+        status, _, payload = call(port, "POST", "/action", token=TOKEN, body={
+            "action": "youtube_search", "text": "lofi beats",
+        })
+        assert status == 200
+        assert payload == {
+            "ok": True, "action": "youtube_search", "message": 'Searched YouTube for "lofi beats".',
+            "query": "lofi beats", "url": "https://www.youtube.com/results?search_query=lofi+beats",
+        }
+        status, _, payload = call(port, "POST", "/action", token=TOKEN, body={"action": "youtube_search", "text": "  "})
+        assert status == 400 and payload["ok"] is False and "nothing to search" in payload["error"].lower()
+        status, _, payload = call(port, "POST", "/action", token=TOKEN, body={
+            "action": "type_text", "target": "freecode", "text": "x" * 3001,
+        })
+        assert status == 400 and payload["ok"] is False
+
+    assert events == [
+        ("sleep", bridge.WINDOW_FOCUS_SETTLE_SECONDS),
+        ("copy", "fix the bug"),
+        ("sleep", bridge.CLIPBOARD_SETTLE_SECONDS),
+        ("press", "ctrl+v"),
+        ("sleep", bridge.SUBMIT_KEY_DELAY_SECONDS),
+        ("press", "enter"),
+        ("resolve", "chrome"),
+        ("run", ["C:/chrome.exe", "https://www.youtube.com/results?search_query=lofi+beats"], {}),
+    ]
