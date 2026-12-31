@@ -122,6 +122,27 @@ def test_normalize_pc_command():
     assert normalize_pc_command({"action": "run_command", "target": "dir"})[1] is not None
 
 
+def test_normalize_pc_command_open_url_requires_a_full_target():
+    for bad in ("", "   ", None):
+        command, problem = normalize_pc_command({"action": "open_url", "target": bad})
+        assert command == {"action": "open_url", "target": "", "text": ""}
+        assert problem is not None and "full URL" in problem and "https://" in problem
+
+
+async def test_pc_command_open_url_without_target_returns_a_hint_without_contacting_the_bridge():
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        return httpx.Response(200, json={"ok": True})
+
+    brain = make_brain(handler, pc_bridge_url=BRIDGE_URL, pc_bridge_token="k")
+    result = await brain.run_tool("pc_command", {"action": "open_url", "target": ""})
+    assert result["ok"] is False and result["configuration_required"] is False
+    assert "full URL" in result["error"] and "https://" in result["error"]
+    assert calls == []  # nothing is sent to the laptop bridge
+
+
 def test_brain_key_allowlist_matches_the_pc_bridge():
     from app.brain import PC_KEY_COMBOS
     from pc_bridge.server import ALLOWED_KEYS
@@ -575,6 +596,79 @@ async def test_reply_falls_through_the_whole_chain_before_sleeping_and_gives_up_
     assert sum("retry 2 of 2 in 3.5 s" in message and "all 3 models" in message for message in messages) == 1
 
 
+async def test_reply_rate_limit_after_a_successful_tool_confirms_it_instead_of_apologising(monkeypatch, caplog):
+    chat_models: list[str] = []
+    bridge_calls: list[dict] = []
+    sleeps: list[float] = []
+    tool_round_served = False
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal tool_round_served
+        if str(request.url).startswith(BRIDGE_URL):
+            bridge_calls.append(json.loads(request.content))
+            return httpx.Response(200, json={
+                "ok": True, "action": "open_url", "message": "Opened https://example.com.",
+            })
+        payload = json.loads(request.content)
+        chat_models.append(payload["model"])
+        if not tool_round_served:
+            tool_round_served = True
+            return chat_response(None, [tool_call("pc_command", {"action": "open_url", "target": "https://example.com"})])
+        return httpx.Response(429, json={"error": {"message": "Rate limit reached"}})
+
+    import app.brain as brain_module
+
+    async def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+
+    monkeypatch.setattr(brain_module.asyncio, "sleep", fake_sleep)
+    brain = make_brain(
+        handler,
+        pc_bridge_url=BRIDGE_URL,
+        pc_bridge_token="k",
+        fallback_models=["openai/gpt-oss-120b", "qwen/qwen3.8-27b"],
+    )
+    with caplog.at_level(logging.WARNING, logger="jarvis.brain"):
+        reply = await brain.reply([], "open example dot com")
+
+    # The action already ran, so the caller hears confirmation instead of the services apology.
+    assert reply == "Done, sir."
+    assert reply != brain_module.UNREACHABLE_REPLY
+    assert bridge_calls == [{"action": "open_url", "target": "https://example.com", "text": ""}]
+    chain = ["openai/gpt-oss-20b", "openai/gpt-oss-120b", "qwen/qwen3.8-27b"]
+    # Round one (tool call) used the primary; the follow-up reply then tried every model on each pass.
+    assert chat_models == ["openai/gpt-oss-20b", *(chain * 3)]
+    assert sleeps == [2.0, 3.5]  # normal Rate limit policy still runs before giving up
+    assert any("after pc_command succeeded" in record.getMessage() for record in caplog.records)
+
+
+async def test_reply_rate_limit_after_a_failed_tool_still_raises_the_apology(monkeypatch):
+    calls = 0
+    sleeps: list[float] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        if str(request.url).startswith(BRIDGE_URL):
+            return httpx.Response(500, json={"message": "kaboom"})
+        calls += 1
+        if calls == 1:
+            return chat_response(None, [tool_call("pc_command", {"action": "open_url", "target": "https://example.com"})])
+        return httpx.Response(429, json={"error": {"message": "Rate limit reached"}})
+
+    import app.brain as brain_module
+
+    async def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+
+    monkeypatch.setattr(brain_module.asyncio, "sleep", fake_sleep)
+    brain = make_brain(handler, pc_bridge_url=BRIDGE_URL, pc_bridge_token="k")
+    with pytest.raises(brain_module.BrainError) as info:
+        await brain.reply([], "open example dot com")
+    assert info.value.rate_limited is True
+    assert info.value.spoken == brain_module.UNREACHABLE_REPLY
+    assert sleeps == [2.0, 3.5]
+
+
 async def test_non_rate_limit_errors_never_switch_models(monkeypatch):
     seen_models: list[str] = []
     sleeps: list[float] = []
@@ -970,6 +1064,27 @@ def test_pc_command_schema_and_prompt_document_close_tab_hibernate_sleep_and_for
     assert "Only say the bridge is not linked when" in pc_section
     assert "never claim the bridge isn't linked or isn't configured" in pc_section
     assert "timeout" in pc_section and "rejected token" in pc_section
+
+
+def test_close_tab_guidance_never_treats_jarvis_as_a_tab_title():
+    schema = next(tool["function"] for tool in TOOL_SCHEMAS if tool["function"]["name"] == "pc_command")
+    description = schema["description"]
+    assert '"close the tab, JARVIS"' in description
+    assert "addressing the assistant by name" in description
+    assert "never close_tab with target JARVIS" in description
+    assert "Never call open_url with an empty target" in description
+    target = schema["parameters"]["properties"]["target"]["description"]
+    assert "JARVIS" in target and "wake word" in target and "close_tab target" in target
+    assert '"ctrl+w"' in target and "active tab" in target
+    assert "never leave it empty" in target
+
+    prompt = " ".join(SYSTEM_PROMPT.split())
+    assert '"close the tab, JARVIS"' in prompt and '"close this tab"' in prompt
+    assert "addressing you by name, not naming a tab" in prompt
+    assert 'NEVER pass "JARVIS"' in prompt
+    assert "never call open_url with an empty target" in prompt
+    assert "ask the caller for the full address once" in prompt
+    assert "OPENING WEBSITES" in prompt
 
 
 def test_pc_command_normalizes_type_text_target_submit_and_youtube_search():
