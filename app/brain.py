@@ -305,6 +305,18 @@ TOOL_CONFIRMATION_REPLY = "Done, sir."
 # 3.5 s) and try the chain again; server errors and network blips get one short 0.8 s pause.
 RETRY_DELAY_SECONDS = 0.8
 RATE_LIMIT_RETRY_DELAYS = (2.0, 3.5)
+# Groq answers HTTP 413 ("Request too large") when a request would exceed a model's
+# tokens-per-minute limit (for example qwen/qwen3.8-27b at 7,000 TPM). That is a per-minute
+# limit, not a malformed request, so the wrapper walks to the next fallback model (and Gemini)
+# exactly like a 429 instead of giving up on the first model.
+TOKEN_LIMIT_STATUS = 413
+RATE_LIMIT_STATUSES = (429, TOKEN_LIMIT_STATUS)
+
+# History sent to the model is slightly trimmed: the system prompt plus tool schemas already
+# take most of a tight fallback model's per-minute token budget, so older turns and very long
+# messages are dropped from the request (the stored history itself is untouched).
+MAX_HISTORY_MESSAGES_SENT = 8
+MAX_HISTORY_MESSAGE_CHARS = 500
 
 
 class BrainError(RuntimeError):
@@ -313,7 +325,7 @@ class BrainError(RuntimeError):
     def __init__(self, message: str, spoken: str | None = None, *, rate_limited: bool = False) -> None:
         super().__init__(message)
         self.spoken = spoken or UNREACHABLE_REPLY
-        # True only when the request gave up because every model returned HTTP 429.
+        # True only when the request gave up because every model returned HTTP 429/413.
         self.rate_limited = rate_limited
 
 
@@ -382,11 +394,39 @@ def with_browser_search(payload: dict, model: Any) -> dict:
     }
 
 
+def _trim_history(messages: list[dict]) -> list[dict]:
+    """Keep only the most recent history turns and cap very long history messages.
+
+    Returns new dicts so the caller's stored history is never mutated. Only when older turns are
+    actually dropped is the kept slice pulled forward to a user message, so an assistant reply is
+    never sent without the message it answers (a short history is left exactly as given).
+    """
+    truncated = len(messages) > MAX_HISTORY_MESSAGES_SENT
+    trimmed = list(messages[-MAX_HISTORY_MESSAGES_SENT:])
+    if truncated:
+        while trimmed and trimmed[0].get("role") != "user":
+            trimmed = trimmed[1:]
+    result: list[dict] = []
+    for message in trimmed:
+        item = dict(message)
+        content = item.get("content")
+        if isinstance(content, str) and len(content) > MAX_HISTORY_MESSAGE_CHARS:
+            item["content"] = content[:MAX_HISTORY_MESSAGE_CHARS].rstrip() + "…"
+        result.append(item)
+    return result
+
+
+def _limit_label(status: int) -> str:
+    return "rate limit (429)" if status == 429 else "token limit (413)"
+
+
 def _friendly_provider_error(provider: str, status: int, detail: str, what: str) -> str:
     if status in (401, 403):
         return f"{provider} rejected the API key while handling {what}."
     if status == 429:
         return f"{provider} is rate-limiting {what} right now."
+    if status == TOKEN_LIMIT_STATUS:
+        return f"{provider} rejected {what} as too large for its token limit right now."
     if status >= 500:
         return f"{provider} is having trouble with {what} right now."
     return f"{provider} could not handle {what}" + (f": {detail}" if detail else ".")
@@ -704,7 +744,7 @@ class JarvisBrain:
             conversation.append(message)
         messages: list[dict] = [
             {"role": "system", "content": self._system_message(memory_context, extra_instructions)},
-            *conversation,
+            *_trim_history(conversation),
             {"role": "user", "content": user_text},
         ]
         # Latest tool call that completed with ok=True in this turn. If the next model round is
@@ -936,9 +976,10 @@ class JarvisBrain:
         """POST to Groq with model fallback and polite retries before giving up.
 
         Chat completions walk self.model_chain ([chat model, *fallback models]): on a 429 rate
-        limit the wrapper logs the switch and immediately tries the next model, with no sleep.
-        When every model in the chain is rate-limited and a Gemini key is configured, chat
-        completions switch straight to Gemini (gemini-3.5-flash-lite, then gemini-3.1-flash-lite)
+        limit or a 413 token-limit ("Request too large", e.g. qwen/qwen3.8-27b at 7,000 TPM) the
+        wrapper logs the switch and immediately tries the next model, with no sleep.
+        When every model in the chain is rate- or token-limited and a Gemini key is configured,
+        chat completions switch straight to Gemini (gemini-3.5-flash-lite, then gemini-3.1-flash-lite)
         instead of waiting on Groq; without a Gemini key the wrapper waits RATE_LIMIT_RETRY_DELAYS
         (2.0 s then 3.5 s) and tries the whole Groq chain again. Server errors and network blips
         keep the single shorter 0.8 second pause. Calls without a JSON model (speech recognition)
@@ -967,6 +1008,7 @@ class JarvisBrain:
                 # qwen/qwen3.8-27b does not. Speech recognition has no JSON body and is skipped.
                 body = with_browser_search(body, body.get("model"))
             rate_limited = False
+            limit_status = 0
             try:
                 response = await self._client.post(url, headers=headers, json=body, files=files, data=data)
             except httpx.HTTPError as exc:
@@ -975,31 +1017,34 @@ class JarvisBrain:
                 if response.status_code == 200:
                     return response
                 detail = _error_message(response)
-                if response.status_code not in (429, 500, 502, 503, 504):
+                if response.status_code not in (*RATE_LIMIT_STATUSES, 500, 502, 503, 504):
                     raise BrainError(_friendly_groq_error(response.status_code, detail, what))
                 last_problem = _friendly_groq_error(response.status_code, detail, what)
-                rate_limited = response.status_code == 429
+                rate_limited = response.status_code in RATE_LIMIT_STATUSES
+                if rate_limited:
+                    limit_status = response.status_code
             last_was_rate_limit = rate_limited
             if rate_limited:
+                label = _limit_label(limit_status)
                 if model_index + 1 < len(chain):
                     next_model = chain[model_index + 1]
                     logger.warning(
-                        "Groq rate limit (429) on %s; falling back to %s (%s)",
-                        model, next_model, what,
+                        "Groq %s on %s; falling back to %s (%s)",
+                        label, model, next_model, what,
                     )
                     model_index += 1
                     continue
-                # Every model in the chain is rate-limited. With a Gemini key configured, switch
-                # providers right away instead of sleeping on Groq's exhausted buckets; only chat
-                # completions (json_body present) can switch. Without a key the Groq-only retry
+                # Every model in the chain is rate- or token-limited. With a Gemini key configured,
+                # switch providers right away instead of sleeping on Groq's exhausted buckets; only
+                # chat completions (json_body present) can switch. Without a key the Groq-only retry
                 # behaviour below is unchanged.
                 if self._gemini_api_key and json_body is not None:
                     logger.warning(
-                        "Groq rate limit (429) on all %d models (%s) while handling %s; falling back to Gemini",
-                        len(chain), ", ".join(str(name) for name in chain), what,
+                        "Groq %s on all %d models (%s) while handling %s; falling back to Gemini",
+                        label, len(chain), ", ".join(str(name) for name in chain), what,
                     )
                     return await self._post_gemini(json_body, what=what)
-                # Every model in the chain is rate-limited: wait out Groq's window, then start over.
+                # Every model in the chain hit its limit: wait out Groq's window, then start over.
                 if rate_limit_retries >= len(RATE_LIMIT_RETRY_DELAYS):
                     break
                 delay = RATE_LIMIT_RETRY_DELAYS[rate_limit_retries]
@@ -1007,14 +1052,14 @@ class JarvisBrain:
                 model_index = 0
                 if len(chain) > 1:
                     logger.warning(
-                        "Groq rate limit (429) on all %d models (%s) while handling %s; retry %d of %d in %.1f s",
-                        len(chain), ", ".join(str(name) for name in chain), what,
+                        "Groq %s on all %d models (%s) while handling %s; retry %d of %d in %.1f s",
+                        label, len(chain), ", ".join(str(name) for name in chain), what,
                         rate_limit_retries, len(RATE_LIMIT_RETRY_DELAYS), delay,
                     )
                 else:
                     logger.warning(
-                        "Groq rate limit (429) while handling %s; retry %d of %d in %.1f s",
-                        what, rate_limit_retries, len(RATE_LIMIT_RETRY_DELAYS), delay,
+                        "Groq %s while handling %s; retry %d of %d in %.1f s",
+                        label, what, rate_limit_retries, len(RATE_LIMIT_RETRY_DELAYS), delay,
                     )
                 await asyncio.sleep(delay)
                 continue
@@ -1050,6 +1095,7 @@ class JarvisBrain:
             model = chain[model_index]
             body = with_browser_search({**json_body, "model": model}, model)
             rate_limited = False
+            limit_status = 0
             try:
                 response = await self._client.post(url, headers=headers, json=body)
             except httpx.HTTPError as exc:
@@ -1058,30 +1104,33 @@ class JarvisBrain:
                 if response.status_code == 200:
                     return response
                 detail = _error_message(response)
-                if response.status_code not in (429, 500, 502, 503, 504):
+                if response.status_code not in (*RATE_LIMIT_STATUSES, 500, 502, 503, 504):
                     raise BrainError(_friendly_gemini_error(response.status_code, detail, what))
                 last_problem = _friendly_gemini_error(response.status_code, detail, what)
-                rate_limited = response.status_code == 429
+                rate_limited = response.status_code in RATE_LIMIT_STATUSES
+                if rate_limited:
+                    limit_status = response.status_code
             last_was_rate_limit = rate_limited
             if rate_limited:
+                label = _limit_label(limit_status)
                 if model_index + 1 < len(chain):
                     next_model = chain[model_index + 1]
                     logger.warning(
-                        "Gemini rate limit (429) on %s; falling back to %s (%s)",
-                        model, next_model, what,
+                        "Gemini %s on %s; falling back to %s (%s)",
+                        label, model, next_model, what,
                     )
                     model_index += 1
                     continue
-                # Every Gemini model is rate-limited: wait out the window, then restart Gemini
-                # only. Groq is not tried again on this request.
+                # Every Gemini model hit its rate or token limit: wait out the window, then restart
+                # Gemini only. Groq is not tried again on this request.
                 if rate_limit_retries >= len(RATE_LIMIT_RETRY_DELAYS):
                     break
                 delay = RATE_LIMIT_RETRY_DELAYS[rate_limit_retries]
                 rate_limit_retries += 1
                 model_index = 0
                 logger.warning(
-                    "Gemini rate limit (429) on all %d models (%s) while handling %s; retry %d of %d in %.1f s",
-                    len(chain), ", ".join(str(name) for name in chain), what,
+                    "Gemini %s on all %d models (%s) while handling %s; retry %d of %d in %.1f s",
+                    label, len(chain), ", ".join(str(name) for name in chain), what,
                     rate_limit_retries, len(RATE_LIMIT_RETRY_DELAYS), delay,
                 )
                 await asyncio.sleep(delay)

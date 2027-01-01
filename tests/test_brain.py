@@ -2143,3 +2143,134 @@ async def test_system_prompt_says_when_no_mailboxes_are_configured(monkeypatch):
         "No email mailboxes are configured yet, so email is not set up. "
         "If the caller asks about email, say so plainly.\n\n"
     ) in system
+
+
+# --------------------------------------------------------------------------- 413 token limit + history trim
+async def test_groq_413_request_too_large_walks_fallbacks_and_uses_gemini(monkeypatch, caplog):
+    groq_payloads: list[dict] = []
+    gemini_requests: list[httpx.Request] = []
+    sleeps: list[float] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url).startswith(GEMINI_TEST_URL):
+            gemini_requests.append(request)
+            return chat_response("Gemini here, sir.")
+        groq_payloads.append(json.loads(request.content))
+        return httpx.Response(
+            413,
+            json={
+                "error": {
+                    "message": "Request too large for model qwen/qwen3.8-27b on tokens per minute (TPM): "
+                    "Limit 7000, Used 7000, Requested 7900.",
+                    "type": "tokens",
+                    "code": "rate_limit_exceeded",
+                }
+            },
+        )
+
+    import app.brain as brain_module
+
+    async def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+
+    monkeypatch.setattr(brain_module.asyncio, "sleep", fake_sleep)
+    brain = make_brain(
+        handler,
+        fallback_models=["openai/gpt-oss-120b", "qwen/qwen3.8-27b"],
+        gemini_api_key="gemini-test-key",
+        gemini_base_url=GEMINI_TEST_URL + "/",
+    )
+    with caplog.at_level(logging.WARNING, logger="jarvis.brain"):
+        reply = await brain.reply([], "hello")
+
+    assert reply == "Gemini here, sir."
+    # A 413 token limit must not abort the turn: primary, both fallbacks, then Gemini.
+    assert [payload["model"] for payload in groq_payloads] == [
+        "openai/gpt-oss-20b", "openai/gpt-oss-120b", "qwen/qwen3.8-27b",
+    ]
+    assert sleeps == []
+    assert len(gemini_requests) == 1
+    assert json.loads(gemini_requests[0].content)["model"] == "gemini-3.5-flash-lite"
+    messages = [record.getMessage() for record in caplog.records]
+    assert any(
+        "Groq token limit (413) on openai/gpt-oss-20b; falling back to openai/gpt-oss-120b" in message
+        for message in messages
+    )
+    assert any(
+        "Groq token limit (413) on all 3 models (openai/gpt-oss-20b, openai/gpt-oss-120b, "
+        "qwen/qwen3.8-27b) while handling the conversation; falling back to Gemini" in message
+        for message in messages
+    )
+
+
+async def test_groq_413_moves_to_next_fallback_model_and_succeeds(monkeypatch, caplog):
+    models_tried: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        model = json.loads(request.content)["model"]
+        models_tried.append(model)
+        if model == "openai/gpt-oss-20b":
+            return httpx.Response(413, json={"error": {"message": "Request too large for model openai/gpt-oss-20b"}})
+        return chat_response("Back on the fallback model, sir.")
+
+    brain = make_brain(handler, fallback_models=["openai/gpt-oss-120b", "qwen/qwen3.8-27b"])
+    with caplog.at_level(logging.WARNING, logger="jarvis.brain"):
+        reply = await brain.reply([], "hello")
+
+    assert reply == "Back on the fallback model, sir."
+    assert models_tried == ["openai/gpt-oss-20b", "openai/gpt-oss-120b"]
+    assert any(
+        "Groq token limit (413) on openai/gpt-oss-20b; falling back to openai/gpt-oss-120b" in record.getMessage()
+        for record in caplog.records
+    )
+
+
+async def test_reply_trims_long_history_to_the_most_recent_turns():
+    seen: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(json.loads(request.content))
+        return chat_response("Very well, sir.")
+
+    history = []
+    for index in range(8):
+        history.append({"role": "user", "content": f"user message {index}"})
+        history.append({"role": "assistant", "content": f"reply {index}"})
+    history[10] = {"role": "assistant", "content": "x" * 900}  # reply 5: overlong, inside the last 8
+    brain = make_brain(handler)
+    await brain.reply(history, "and now?")
+
+    payload_messages = seen[0]["messages"]
+    assert payload_messages[0]["role"] == "system"
+    sent_history = payload_messages[1:-1]
+    # Only the most recent 8 history entries are sent, starting on a user message.
+    assert len(sent_history) <= 8
+    assert sent_history[0]["role"] == "user"
+    assert sent_history[0]["content"] == "user message 4"
+    assert sent_history[-1] == {"role": "assistant", "content": "reply 7"}
+    assert payload_messages[-1] == {"role": "user", "content": "and now?"}
+    # The overlong history message was capped, and the caller's list was not mutated.
+    capped = next(message for message in sent_history if message["role"] == "assistant" and message["content"].startswith("xxx"))
+    assert len(capped["content"]) == 501 and capped["content"].endswith("…")
+    assert history[10]["content"] == "x" * 900
+
+
+async def test_reply_keeps_short_history_untouched():
+    seen: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(json.loads(request.content))
+        return chat_response("Very well, sir.")
+
+    history = [
+        {"role": "user", "content": "hello"},
+        {"role": "assistant", "content": "Good evening, sir."},
+    ]
+    brain = make_brain(handler)
+    await brain.reply(history, "how are you?")
+    assert seen[0]["messages"][1:] == [
+        {"role": "user", "content": "hello"},
+        {"role": "assistant", "content": "Good evening, sir."},
+        {"role": "user", "content": "how are you?"},
+    ]
+
