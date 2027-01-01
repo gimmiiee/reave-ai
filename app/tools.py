@@ -163,7 +163,9 @@ def _when_phrase(moment: datetime, current: datetime) -> str:
     return f"on {day_phrase} at {clock}"
 
 
-def set_reminder(message: str, trigger_at_iso: str, *, now: datetime | None = None) -> str:
+def set_reminder(
+    message: str, trigger_at_iso: str, *, channel: str = "call", now: datetime | None = None
+) -> str:
     """Save a reminder for a future PKT time. Returns a short spoken confirmation."""
     text = _shorten(_clean(message), memory.MAX_REMINDER_CHARS)
     if not text:
@@ -181,16 +183,24 @@ def set_reminder(message: str, trigger_at_iso: str, *, now: datetime | None = No
     current = _as_pkt(now)
     if trigger <= current:
         return "That reminder time has already passed, sir. Please give me a time in the future."
+    channel = memory.normalize_reminder_channel(channel)
     try:
-        reminder_id = memory.save_reminder(text, trigger.isoformat(timespec="seconds"))
+        reminder_id = memory.save_reminder(text, trigger.isoformat(timespec="seconds"), channel=channel)
     except Exception as exc:
         logger.warning("Could not save reminder (%s): %s", exc.__class__.__name__, exc)
         return "Could not save that reminder right now, sir."
     if reminder_id is None:
         return "Could not save that reminder right now, sir."
     day_phrase = _reminder_day_phrase(trigger.date(), current.date())
-    when = f"{day_phrase} at {_clock_text(trigger)}" if day_phrase else _clock_text(trigger)
-    return f"Reminder set for {when}."
+    clock = _clock_text(trigger)
+    if not day_phrase:
+        when = f"at {clock}"
+    elif day_phrase == "tomorrow":
+        when = f"tomorrow at {clock}"
+    else:
+        when = f"on {day_phrase} at {clock}"
+    verb = "DM" if channel == "dm" else "call"
+    return f"I'll {verb} you {when}."
 
 
 def list_reminders(*, now: datetime | None = None) -> str:
@@ -392,7 +402,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "set_reminder",
-            "description": "Set a proactive reminder: when it is due, JARVIS will call the caller's phone and remind them. The reminder time must be an ISO 8601 timestamp in Pakistan time (Asia/Karachi). If the caller gives a relative time like 'in 5 minutes' or 'tonight at 10', work out the exact date and time from the current Pakistan date and time already given in the system prompt; do not call get_current_time first.",
+            "description": "Set a proactive reminder. By default, when it is due, JARVIS calls the caller's phone and reminds them. Pass channel='dm' when the caller asks you to text, DM, or message them back instead (for example 'text me back in 2 mins' or 'DM me at 9'); otherwise use the default channel='call'. The reminder time must be an ISO 8601 timestamp in Pakistan time (Asia/Karachi). If the caller gives a relative time like 'in 5 minutes' or 'tonight at 10', work out the exact date and time from the current Pakistan date and time already given in the system prompt; do not call get_current_time first.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -402,7 +412,12 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     },
                     "trigger_at_iso": {
                         "type": "string",
-                        "description": "When to call and remind them, in ISO 8601 local Pakistan time (24-hour clock), for example '2026-12-30T21:30' or '2026-12-30T21:30:00+05:00'.",
+                        "description": "When to remind them, in ISO 8601 local Pakistan time (24-hour clock), for example '2026-12-30T21:30' or '2026-12-30T21:30:00+05:00'.",
+                    },
+                    "channel": {
+                        "type": "string",
+                        "enum": ["call", "dm"],
+                        "description": "How to deliver the reminder when due: 'dm' when the caller asks to text, DM, or message them back; otherwise 'call' (the default) to phone them.",
                     },
                 },
                 "required": ["message", "trigger_at_iso"],
@@ -538,7 +553,12 @@ async def run_tool(name: str, arguments: dict | None = None) -> str:
                 args.get("duration_minutes", 30),
             )
         if name == "set_reminder":
-            return await asyncio.to_thread(set_reminder, args.get("message", ""), args.get("trigger_at_iso", ""))
+            return await asyncio.to_thread(
+                set_reminder,
+                args.get("message", ""),
+                args.get("trigger_at_iso", ""),
+                channel=args.get("channel", "call"),
+            )
         if name == "list_reminders":
             return await asyncio.to_thread(list_reminders)
         if name == "cancel_reminder":

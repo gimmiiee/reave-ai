@@ -1699,7 +1699,9 @@ def test_system_prompt_uses_injected_pkt_time_for_relative_reminder_times():
     assert "ISO 8601 timestamp in Pakistan time" in prompt
     assert '"Tonight at 10" means 10 PM PKT today, or tomorrow if it is already past 10 PM' in prompt
     assert "set a new reminder for now plus that delay with the same reminder message" in prompt
-    assert "Reminder set for 9:30 PM." in prompt
+    assert "I'll call you at 9:30 PM." in prompt
+    assert "I'll DM you at 9:30 PM." in prompt
+    assert 'channel="dm"' in prompt
 
 
 async def test_system_prompt_carries_current_pkt_time_on_every_turn():

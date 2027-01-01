@@ -72,6 +72,11 @@ def test_tool_schemas_are_openai_compatible():
     set_reminder_schema = next(s for s in tools.TOOL_SCHEMAS if s["function"]["name"] == "set_reminder")
     assert "get_current_time" in set_reminder_schema["function"]["description"]
     assert "in 5 minutes" in set_reminder_schema["function"]["description"]
+    set_reminder_params = set_reminder_schema["function"]["parameters"]
+    assert "channel" not in set_reminder_params["required"]
+    channel_schema = set_reminder_params["properties"]["channel"]
+    assert channel_schema["type"] == "string" and channel_schema["enum"] == ["call", "dm"]
+    assert "text" in channel_schema["description"].lower() and "dm" in channel_schema["description"].lower()
     send_schema = next(s for s in tools.TOOL_SCHEMAS if s["function"]["name"] == "send_email")
     assert "confirm" in send_schema["function"]["description"].lower()
     assert send_schema["function"]["parameters"]["properties"]["in_reply_to"]["type"] == "string"
@@ -193,41 +198,65 @@ NOW_PKT_EVENING = datetime(2026, 12, 29, 16, 0, tzinfo=UTC)  # Tuesday, 29 Decem
 
 def test_set_reminder_confirms_in_pkt_and_saves_row():
     text = tools.set_reminder("  Take   medicine ", "2026-12-29T21:30", now=NOW_PKT_EVENING)
-    assert text == "Reminder set for 9:30 PM."
+    assert text == "I'll call you at 9:30 PM."
     rows = memory.list_pending_reminders()
     assert len(rows) == 1
     assert rows[0]["message"] == "Take medicine"
     assert rows[0]["trigger_at_iso"] == "2026-12-29T21:30:00+05:00"
+    assert rows[0]["channel"] == "call"
 
     assert tools.set_reminder("Call Ali", "2026-12-30T09:15", now=NOW_PKT_EVENING) == (
-        "Reminder set for tomorrow at 9:15 AM."
+        "I'll call you tomorrow at 9:15 AM."
     )
     assert tools.set_reminder("Pay rent", "2026-12-31T10:00", now=NOW_PKT_EVENING) == (
-        "Reminder set for Thursday, 31 December at 10:00 AM."
+        "I'll call you on Thursday, 31 December at 10:00 AM."
     )
     assert tools.set_reminder("Dentist", "2027-01-05T08:00", now=NOW_PKT_EVENING) == (
-        "Reminder set for Tuesday, 5 January 2027 at 8:00 AM."
+        "I'll call you on Tuesday, 5 January 2027 at 8:00 AM."
     )
     assert tools.set_reminder("Midnight snack", "2026-12-30T00:00", now=NOW_PKT_EVENING) == (
-        "Reminder set for tomorrow at 12:00 AM."
+        "I'll call you tomorrow at 12:00 AM."
     )
     assert tools.set_reminder("Lunch", "2026-12-30T12:00", now=NOW_PKT_EVENING) == (
-        "Reminder set for tomorrow at 12:00 PM."
+        "I'll call you tomorrow at 12:00 PM."
     )
     assert len(memory.list_pending_reminders()) == 6
+
+
+def test_set_reminder_dm_channel_confirms_and_saves_dm():
+    text = tools.set_reminder("Text me back", "2026-12-29T21:30", channel="dm", now=NOW_PKT_EVENING)
+    assert text == "I'll DM you at 9:30 PM."
+    assert tools.set_reminder("Later DM", "2026-12-30T09:15", channel=" DM ", now=NOW_PKT_EVENING) == (
+        "I'll DM you tomorrow at 9:15 AM."
+    )
+    assert tools.set_reminder("Far DM", "2027-01-05T08:00", channel="dm", now=NOW_PKT_EVENING) == (
+        "I'll DM you on Tuesday, 5 January 2027 at 8:00 AM."
+    )
+    rows = memory.list_pending_reminders()
+    assert [(row["message"], row["channel"]) for row in rows] == [
+        ("Text me back", "dm"),
+        ("Later DM", "dm"),
+        ("Far DM", "dm"),
+    ]
+    # Anything other than "dm" is treated as the default call reminder.
+    assert tools.set_reminder("SMS me", "2026-12-29T21:30", channel="sms", now=NOW_PKT_EVENING) == (
+        "I'll call you at 9:30 PM."
+    )
+    sms_row = next(row for row in memory.list_pending_reminders() if row["message"] == "SMS me")
+    assert sms_row["channel"] == "call"
 
 
 def test_set_reminder_converts_other_offsets_to_pkt():
     # 16:30 UTC is 9:30 PM PKT, still "today" in Pakistan.
     assert tools.set_reminder("Evening walk", "2026-12-29T16:30:00Z", now=NOW_PKT_EVENING) == (
-        "Reminder set for 9:30 PM."
+        "I'll call you at 9:30 PM."
     )
     assert tools.set_reminder("Explicit offset", "2026-12-29T22:45:00+05:00", now=NOW_PKT_EVENING) == (
-        "Reminder set for 10:45 PM."
+        "I'll call you at 10:45 PM."
     )
     # 20:00 UTC on the 29th is already 1:00 AM on the 30th in Pakistan.
     assert tools.set_reminder("Late night", "2026-12-29T20:00:00Z", now=NOW_PKT_EVENING) == (
-        "Reminder set for tomorrow at 1:00 AM."
+        "I'll call you tomorrow at 1:00 AM."
     )
     rows = memory.list_pending_reminders()
     assert [row["trigger_at_iso"] for row in rows] == [
@@ -257,7 +286,7 @@ def test_set_reminder_rejects_blank_past_and_unreadable_times_without_saving():
 
 def test_set_reminder_caps_message_length_and_handles_database_errors(monkeypatch):
     text = tools.set_reminder("Y" * 900, "2026-12-29T21:30", now=NOW_PKT_EVENING)
-    assert text == "Reminder set for 9:30 PM."
+    assert text == "I'll call you at 9:30 PM."
     saved = memory.list_pending_reminders()[0]["message"]
     assert len(saved) <= memory.MAX_REMINDER_CHARS and saved.endswith("...")
 
@@ -408,9 +437,9 @@ async def test_calendar_tools_fail_gracefully_when_unconfigured_or_broken(monkey
 async def test_run_tool_dispatches_reminder_tools(monkeypatch):
     calls = []
 
-    def fake_set(message, trigger_at_iso):
-        calls.append(("set", message, trigger_at_iso))
-        return "Reminder set for 9:30 PM."
+    def fake_set(message, trigger_at_iso, *, channel="call"):
+        calls.append(("set", message, trigger_at_iso, channel))
+        return "I'll call you at 9:30 PM." if channel == "call" else "I'll DM you at 9:30 PM."
 
     def fake_list():
         calls.append(("list",))
@@ -426,12 +455,17 @@ async def test_run_tool_dispatches_reminder_tools(monkeypatch):
 
     assert await tools.run_tool(
         "set_reminder", {"message": "Take medicine", "trigger_at_iso": "2026-12-29T21:30", "db_path": "/evil"}
-    ) == "Reminder set for 9:30 PM."
+    ) == "I'll call you at 9:30 PM."
+    assert await tools.run_tool(
+        "set_reminder",
+        {"message": "Text me", "trigger_at_iso": "2026-12-29T21:30", "channel": "dm"},
+    ) == "I'll DM you at 9:30 PM."
     assert await tools.run_tool("list_reminders", {}) == "You have no upcoming reminders, sir."
     assert await tools.run_tool("cancel_reminder", {"reminder_id": 3}) == "Cancelled reminder number 3, sir."
     assert await tools.run_tool("cancel_reminder", {"reminder_id": "4"}) == "Cancelled reminder number 3, sir."
     assert calls == [
-        ("set", "Take medicine", "2026-12-29T21:30"),
+        ("set", "Take medicine", "2026-12-29T21:30", "call"),
+        ("set", "Text me", "2026-12-29T21:30", "dm"),
         ("list",),
         ("cancel", 3),
         ("cancel", "4"),

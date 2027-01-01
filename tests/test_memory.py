@@ -228,6 +228,7 @@ def test_reminders_table_schema_and_coexists_with_memories(tmp_path):
         ("trigger_at_iso", "TEXT", 1, None, 0),
         ("done", "INTEGER", 1, "0", 0),
         ("created_at", "TEXT", 1, None, 0),
+        ("channel", "TEXT", 1, "'call'", 0),
     ]
     assert row[0] == 1 and row[1] == "Take medicine" and row[2] == "2026-12-29T21:30:00+05:00" and row[3] == 0
     datetime.fromisoformat(row[4])
@@ -261,6 +262,7 @@ def test_save_reminder_normalises_to_pkt_cleans_and_validates(tmp_path):
         "id": 1,
         "message": "Take medicine",
         "trigger_at_iso": "2026-12-29T21:30:00+05:00",
+        "channel": "call",
         "created_at": rows[0]["created_at"],
     }
 
@@ -270,6 +272,53 @@ def test_save_reminder_normalises_to_pkt_cleans_and_validates(tmp_path):
     assert memory.save_reminder("Take medicine", "tonight at ten", db_path=clean) is None
     assert memory.save_reminder("Take medicine", "2026-13-40T25:99", db_path=clean) is None
     assert not clean.exists()  # invalid input never creates the database
+
+
+def test_legacy_reminders_table_gains_channel_column_on_next_use(tmp_path):
+    # A pre-channel database: the reminders table has no channel column and one pending row.
+    path = db(tmp_path)
+    with sqlite3.connect(path) as conn:
+        conn.execute(
+            "CREATE TABLE reminders (id INTEGER PRIMARY KEY AUTOINCREMENT, message TEXT NOT NULL, "
+            "trigger_at_iso TEXT NOT NULL, done INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL)"
+        )
+        conn.execute(
+            "INSERT INTO reminders (message, trigger_at_iso, done, created_at) VALUES (?, ?, 0, ?)",
+            ("Old reminder", "2026-12-29T21:30:00+05:00", "2026-12-29T10:00:00+00:00"),
+        )
+        conn.commit()
+    rows = memory.list_pending_reminders(db_path=path)
+    assert [(row["message"], row["channel"]) for row in rows] == [("Old reminder", "call")]
+    with sqlite3.connect(path) as conn:
+        columns = [row[1] for row in conn.execute("PRAGMA table_info(reminders)")]
+    assert "channel" in columns
+    # New reminders can use the new column; the migrated row keeps its "call" default.
+    assert memory.save_reminder("DM me", "2026-12-29T21:31", channel="dm", db_path=path) == 2
+    rows = memory.list_pending_reminders(db_path=path)
+    assert [(row["message"], row["channel"]) for row in rows] == [("Old reminder", "call"), ("DM me", "dm")]
+
+
+def test_save_reminder_normalises_channel_to_call_or_dm(tmp_path):
+    path = db(tmp_path)
+    memory.save_reminder("Default", "2026-12-29T21:30", db_path=path)
+    memory.save_reminder("Upper DM", "2026-12-29T21:31", channel="  DM ", db_path=path)
+    memory.save_reminder("Explicit call", "2026-12-29T21:32", channel="call", db_path=path)
+    for bad in ("text", "sms", "", None, "instagram", 7):
+        memory.save_reminder(f"Unknown {bad!r}", "2026-12-29T21:33", channel=bad, db_path=path)
+    rows = memory.list_pending_reminders(db_path=path)
+    assert [(row["message"], row["channel"]) for row in rows] == [
+        ("Default", "call"),
+        ("Upper DM", "dm"),
+        ("Explicit call", "call"),
+        ("Unknown 'text'", "call"),
+        ("Unknown 'sms'", "call"),
+        ("Unknown ''", "call"),
+        ("Unknown None", "call"),
+        ("Unknown 'instagram'", "call"),
+        ("Unknown 7", "call"),
+    ]
+    due = memory.get_due_reminders("2026-12-30T00:00", db_path=path)
+    assert [(row["message"], row["channel"]) for row in due][:2] == [("Default", "call"), ("Upper DM", "dm")]
 
 
 def test_long_reminder_messages_are_capped(tmp_path):

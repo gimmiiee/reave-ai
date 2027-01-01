@@ -44,7 +44,8 @@ CREATE TABLE IF NOT EXISTS reminders (
     message TEXT NOT NULL,
     trigger_at_iso TEXT NOT NULL,
     done INTEGER NOT NULL DEFAULT 0,
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    channel TEXT NOT NULL DEFAULT 'call'
 )
 """
 
@@ -85,6 +86,14 @@ def _connect(path: Path) -> sqlite3.Connection:
     conn.row_factory = sqlite3.Row
     conn.execute(SCHEMA)
     conn.execute(REMINDERS_SCHEMA)
+    # Existing databases predate the delivery channel column; add it in place, defaulting to "call".
+    reminder_columns = {row[1] for row in conn.execute("PRAGMA table_info(reminders)")}
+    if "channel" not in reminder_columns:
+        try:
+            conn.execute("ALTER TABLE reminders ADD COLUMN channel TEXT NOT NULL DEFAULT 'call'")
+        except sqlite3.OperationalError as exc:  # another connection may have migrated it first
+            if "duplicate column" not in str(exc).lower():
+                raise
     conn.execute(SEEN_EMAILS_SCHEMA)
     return conn
 
@@ -245,22 +254,37 @@ def _clean_reminder(message: object) -> str:
     return text
 
 
+REMINDER_CHANNELS = ("call", "dm")
+
+
+def normalize_reminder_channel(channel: object) -> str:
+    """Return "dm" or "call"; anything unset or unrecognised falls back to "call"."""
+    value = str(channel or "").strip().lower()
+    return value if value in REMINDER_CHANNELS else "call"
+
+
 def _reminder_row(row: sqlite3.Row) -> dict:
     return {
         "id": int(row["id"]),
         "message": row["message"],
         "trigger_at_iso": row["trigger_at_iso"],
+        "channel": normalize_reminder_channel(row["channel"] if "channel" in row.keys() else "call"),
         "created_at": row["created_at"],
     }
 
 
 def save_reminder(
-    message: str, trigger_at_iso: str, *, db_path: str | os.PathLike[str] | None = None
+    message: str,
+    trigger_at_iso: str,
+    *,
+    channel: str = "call",
+    db_path: str | os.PathLike[str] | None = None,
 ) -> int | None:
     """Store a pending reminder and return its row id. Blank input or a bad timestamp returns None.
 
     The trigger time is normalised to Pakistan time (Asia/Karachi) with an explicit +05:00 offset so
-    reminders sort and compare consistently; a value without an offset is taken as PKT.
+    reminders sort and compare consistently; a value without an offset is taken as PKT. The delivery
+    channel is "call" (default) or "dm"; anything else falls back to "call".
     """
     text = _clean_reminder(message)
     moment = _parse_iso(trigger_at_iso)
@@ -269,18 +293,18 @@ def save_reminder(
     created_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
     with _write_lock, closing(_connect(_resolve(db_path))) as conn:
         cursor = conn.execute(
-            "INSERT INTO reminders (message, trigger_at_iso, done, created_at) VALUES (?, ?, 0, ?)",
-            (text, moment.isoformat(timespec="seconds"), created_at),
+            "INSERT INTO reminders (message, trigger_at_iso, done, created_at, channel) VALUES (?, ?, 0, ?, ?)",
+            (text, moment.isoformat(timespec="seconds"), created_at, normalize_reminder_channel(channel)),
         )
         conn.commit()
         return int(cursor.lastrowid) if cursor.lastrowid is not None else None
 
 
 def list_pending_reminders(*, db_path: str | os.PathLike[str] | None = None) -> list[dict]:
-    """Return every reminder not yet delivered as {id, message, trigger_at_iso, created_at}, soonest first."""
+    """Return every pending reminder as {id, message, trigger_at_iso, channel, created_at}, soonest first."""
     with closing(_connect(_resolve(db_path))) as conn:
         rows = conn.execute(
-            "SELECT id, message, trigger_at_iso, created_at FROM reminders "
+            "SELECT id, message, trigger_at_iso, channel, created_at FROM reminders "
             "WHERE done = 0 ORDER BY trigger_at_iso ASC, id ASC"
         ).fetchall()
     return [_reminder_row(row) for row in rows]

@@ -54,13 +54,15 @@ class FakeOpenerBrain:
         return self.opener
 
 
-def make_scheduler(tmp_path, *, sip=None, brain=None, now=None, interval=REMINDER_POLL_SECONDS, **settings_overrides):
+def make_scheduler(
+    tmp_path, *, sip=None, brain=None, now=None, interval=REMINDER_POLL_SECONDS, send_dm=None, **settings_overrides
+):
     settings = make_settings(**settings_overrides)
     sip = sip if sip is not None else FakeSip()
     brain = brain if brain is not None else FakeOpenerBrain()
     clock = {"now": now or pkt(2026, 12, 29, 21, 30)}
     scheduler = ReminderScheduler(
-        settings=settings, sip=sip, brain=brain, interval=interval, now=lambda: clock["now"]
+        settings=settings, sip=sip, brain=brain, send_dm=send_dm, interval=interval, now=lambda: clock["now"]
     )
     return scheduler, sip, brain, clock
 
@@ -299,6 +301,100 @@ async def test_loop_survives_a_failing_tick(tmp_path, monkeypatch):
     assert scheduler.running
     await scheduler.stop()
     assert not scheduler.running
+
+
+async def test_dm_reminder_sends_a_dm_even_while_sip_is_unregistered_and_a_call_is_active(tmp_path):
+    reminder_id = memory.save_reminder("take your medicine", "2026-12-29T21:30", channel="dm")
+    sip = FakeSip(registered=False, call_active=True)
+    sent: list[str] = []
+
+    async def send_dm(text: str) -> bool:
+        sent.append(text)
+        return True
+
+    scheduler, sip, brain, _ = make_scheduler(tmp_path, sip=sip, send_dm=send_dm)
+
+    assert await scheduler.tick() == "take your medicine"
+    assert sent == ["Reminder: take your medicine"]
+    # DM delivery never dials, never asks the brain for a call opener, and ignores SIP/call state.
+    assert sip.calls == [] and brain.calls == []
+    assert memory.list_pending_reminders() == []
+    assert db_done(tmp_path / "memory.db") == [(reminder_id, 1)]
+
+    # Marked done before sending: a second tick cannot send the DM twice.
+    assert await scheduler.tick() is None
+    assert sent == ["Reminder: take your medicine"]
+
+
+async def test_dm_failure_is_logged_and_not_retried(tmp_path, caplog):
+    memory.save_reminder("take your medicine", "2026-12-29T21:30", channel="dm")
+    sent: list[str] = []
+
+    async def rejects(text: str) -> bool:
+        sent.append(text)
+        return False
+
+    scheduler, sip, brain, _ = make_scheduler(tmp_path, send_dm=rejects)
+    with caplog.at_level("WARNING", logger="jarvis.reminders"):
+        assert await scheduler.tick() is None
+    assert sent == ["Reminder: take your medicine"]
+    assert sip.calls == [] and brain.calls == []
+    assert memory.list_pending_reminders() == []  # marked done first, so it can never double-send
+    assert any("not be retried" in record.getMessage() for record in caplog.records)
+
+    memory.save_reminder("call the dentist", "2026-12-29T21:30", channel="dm")
+    attempted: list[str] = []
+
+    async def explodes(text: str) -> bool:
+        attempted.append(text)
+        raise RuntimeError("graph down")
+
+    scheduler._send_dm = explodes
+    assert await scheduler.tick() is None
+    assert attempted == ["Reminder: call the dentist"]
+    assert sip.calls == []
+    assert memory.list_pending_reminders() == []
+
+
+async def test_dm_reminder_falls_back_to_call_when_send_dm_is_not_configured(tmp_path):
+    memory.save_reminder("take your medicine", "2026-12-29T21:30", channel="dm")
+    sip = FakeSip(registered=False)
+    scheduler, sip, brain, _ = make_scheduler(tmp_path, sip=sip)  # no send_dm callback
+
+    # The fallback is a normal call, so the usual SIP guard still applies.
+    assert await scheduler.tick() is None
+    assert sip.calls == [] and brain.calls == []
+    assert len(memory.list_pending_reminders()) == 1
+
+    sip.registered = True
+    assert await scheduler.tick() == "take your medicine"
+    assert sip.calls == [(
+        "sip:owner@sip.linphone.org",
+        "Hey Owner, just a quick nudge about your medicine.",
+        "take your medicine",
+    )]
+    assert memory.list_pending_reminders() == []
+
+
+async def test_call_reminder_still_calls_when_send_dm_is_configured(tmp_path):
+    memory.save_reminder("take your medicine", "2026-12-29T21:30", channel="call")
+    sent: list[str] = []
+
+    async def send_dm(text: str) -> bool:
+        sent.append(text)
+        return True
+
+    sip = FakeSip(registered=False, call_active=True)
+    scheduler, sip, brain, _ = make_scheduler(tmp_path, sip=sip, send_dm=send_dm)
+
+    # A call reminder keeps the existing guard behaviour and never uses the DM callback.
+    assert await scheduler.tick() is None
+    assert sent == [] and sip.calls == []
+
+    sip.registered, sip.call_active = True, False
+    assert await scheduler.tick() == "take your medicine"
+    assert sent == []
+    assert len(sip.calls) == 1
 
 
 def test_pkt_now_iso_converts_to_pakistan_time():

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import logging
 import os
 import sys
@@ -126,7 +127,15 @@ async def run(settings: Settings) -> None:
     server = uvicorn.Server(config)
 
     sip.start()
-    reminders = ReminderScheduler(settings=settings, sip=sip, brain=brain)
+    # DM reminders go to the first configured owner ID, matching InstagramWebhook._capture_guest_lead.
+    owner_dm_id = next(
+        (part.strip() for part in str(settings.ig_allowed_sender_id or "").split(",") if part.strip()), ""
+    )
+    instagram = getattr(app.state, "instagram", None)
+    send_dm = None
+    if instagram is not None and owner_dm_id:
+        send_dm = functools.partial(instagram.send_message, owner_dm_id)
+    reminders = ReminderScheduler(settings=settings, sip=sip, brain=brain, send_dm=send_dm)
     reminders.start()
     email_accounts = parse_email_accounts()
     email_watcher = EmailWatcher(settings=settings, sip=sip, brain=brain, accounts=email_accounts)

@@ -15,7 +15,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from datetime import datetime, timezone
-from typing import Any, Callable
+from typing import Any, Awaitable, Callable
 
 from . import memory
 from .brain import reminder_fallback_opener
@@ -43,12 +43,16 @@ class ReminderScheduler:
         settings: Any,
         sip: Any,
         brain: Any,
+        send_dm: Callable[[str], Awaitable[Any]] | None = None,
         interval: float = REMINDER_POLL_SECONDS,
         now: Callable[[], datetime] | None = None,
     ) -> None:
         self._settings = settings
         self._sip = sip
         self._brain = brain
+        # Optional bound coroutine (e.g. InstagramWebhook.send_message with the owner's ID) that
+        # delivers "Reminder: ..." as a DM. Without it, DM reminders fall back to an outbound call.
+        self._send_dm = send_dm
         self.interval = max(0.05, float(interval))
         self._now = now or (lambda: datetime.now(timezone.utc))
         self._task: asyncio.Task | None = None
@@ -105,19 +109,24 @@ class ReminderScheduler:
         if not due:
             return None
 
-        if bool(getattr(self._sip, "call_active", False)):
-            logger.info("%d reminder(s) due, but a call is active; will retry in %g s", len(due), self.interval)
-            return None
-        if not bool(getattr(self._sip, "registered", False)):
-            logger.info("%d reminder(s) due, but SIP is not registered yet; will retry in %g s", len(due), self.interval)
-            return None
-
         reminder = due[0]
         reminder_id = reminder["id"]
         message = str(reminder.get("message") or "").strip()
+        channel = memory.normalize_reminder_channel(reminder.get("channel", "call"))
+        # A DM is delivered over the Instagram Graph API, so it needs neither a free line nor SIP.
+        # Without a configured DM sender, fall through to the normal call path so nothing is lost.
+        send_dm = self._send_dm if channel == "dm" else None
 
-        # Mark done BEFORE generating or dialing: even a slow LLM or an overlapping tick can never
-        # make this reminder call twice.
+        if send_dm is None:
+            if bool(getattr(self._sip, "call_active", False)):
+                logger.info("%d reminder(s) due, but a call is active; will retry in %g s", len(due), self.interval)
+                return None
+            if not bool(getattr(self._sip, "registered", False)):
+                logger.info("%d reminder(s) due, but SIP is not registered yet; will retry in %g s", len(due), self.interval)
+                return None
+
+        # Mark done BEFORE generating, dialing, or sending: even a slow LLM, a slow Graph call or an
+        # overlapping tick can never make this reminder go out twice.
         try:
             marked = await asyncio.to_thread(memory.mark_reminder_done, reminder_id)
         except Exception as exc:
@@ -128,6 +137,20 @@ class ReminderScheduler:
         if not marked:
             logger.info("Reminder %s was already handled elsewhere; skipping", reminder_id)
             return None
+
+        if send_dm is not None:
+            try:
+                sent = await send_dm(f"Reminder: {message}")
+            except Exception as exc:
+                logger.warning(
+                    "Could not send the DM for reminder %s (%s): %s", reminder_id, exc.__class__.__name__, exc
+                )
+                return None
+            if sent is False:
+                logger.warning("Could not send the DM for reminder %s; the reminder will not be retried", reminder_id)
+                return None
+            logger.info("Reminder %s sent as a DM: %s", reminder_id, message[:160])
+            return message
 
         try:
             opener = await self._brain.compose_reminder_opener(message, now=now)
