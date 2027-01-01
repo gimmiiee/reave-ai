@@ -295,7 +295,7 @@ def test_find_account_matches_name_case_insensitively_or_by_login():
 # --------------------------------------------------------------------------- IMAP fetch
 def test_fetch_unread_emails_returns_only_last_24_hours_newest_first_with_short_body():
     account = make_account("Work")
-    long_body = "Hello Ghilman, " + ("this is a long paragraph. " * 40)
+    long_body = "Hello Owner, " + ("this is a long paragraph. " * 40)
     old_raw = email_raw(
         sender="Old Sender <old@example.com>", subject="Ancient news",
         date="Sun, 27 Dec 2026 10:00:00 +0500", message_id="<old@example.com>",
@@ -336,7 +336,7 @@ def test_fetch_unread_emails_returns_only_last_24_hours_newest_first_with_short_
     assert recent.subject == "Dinner tonight?"
     assert recent.date == "Tue, 29 Dec 2026 18:00:00 +0500"
     assert recent.message_id == "<recent@example.com>"
-    assert recent.body.startswith("Hello Ghilman, this is a long paragraph.")
+    assert recent.body.startswith("Hello Owner, this is a long paragraph.")
     assert len(recent.body) <= email_watcher.MAX_BODY_CHARS == 400
     assert recent.body.endswith("...")
 
@@ -793,7 +793,7 @@ class FakeSip:
 class FakeOpenerBrain:
     def __init__(
         self,
-        opener: str = "Hey Ghilmaan, Ali just emailed your Work inbox about dinner tonight.",
+        opener: str = "Hey Owner, Ali just emailed your Work inbox about dinner tonight.",
         error: Exception | None = None,
     ) -> None:
         self.opener = opener
@@ -868,7 +868,7 @@ async def test_tick_announces_important_email_with_llm_opener_and_pins_context(m
     announced = await watcher.tick()
     assert isinstance(announced, FetchedEmail) and announced.message_id == "<w1@example.com>"
     expected_summary = "Ali asked if you are free for dinner tonight."
-    opener = "Hey Ghilmaan, Ali just emailed your Work inbox about dinner tonight."
+    opener = "Hey Owner, Ali just emailed your Work inbox about dinner tonight."
     assert brain.calls == [{
         "summary": expected_summary, "mailbox": "Work",
         "sender": "Ali Khan <ali@example.com>", "subject": "Dinner tonight?",
@@ -1299,9 +1299,9 @@ async def test_failed_baseline_fetch_is_retried_and_never_alerts_before_it_succe
 # --------------------------------------------------------------------------- Google account data-sharing notices
 def test_google_account_data_sharing_notice_phrases_are_detected_for_the_google_sender():
     for subject, body in (
-        ("You shared some Google Account data with Reave", "You shared some Google Account data with Reave."),
-        ("Data sharing update", "You shared your account data with Reave on 29 December."),
-        ("Sharing update", "You shared account data with an app called Reave."),
+        ("You shared some Google Account data with Acme", "You shared some Google Account data with Acme."),
+        ("Data sharing update", "You shared your account data with Acme on 29 December."),
+        ("Sharing update", "You shared account data with an app called Acme."),
     ):
         notice = sample_item(sender="Google <noreply-accounts@google.com>", subject=subject, body=body)
         assert is_google_data_sharing_notice(notice) is True
@@ -1317,11 +1317,11 @@ def test_google_account_data_sharing_notice_phrases_are_detected_for_the_google_
 def test_google_account_data_sharing_notices_are_ignored_without_asking_groq():
     notice = sample_item(
         sender="Google <noreply-accounts@google.com>",
-        subject="You shared some Google Account data with Reave",
-        body="You shared some Google Account data with Reave. You can review this in your Google Account.",
+        subject="You shared some Google Account data with Acme",
+        body="You shared some Google Account data with Acme. You can review this in your Google Account.",
         message_id="<share@example.com>",
     )
-    groq = FakeGroq(triage_json(True, "Google shared account data with Reave."))
+    groq = FakeGroq(triage_json(True, "Google shared account data with Acme."))
     result = triage_and_record(notice, client=groq)
     assert result["important"] is False and result["summary"] == "" and result["failed"] is False
     assert groq.calls == []  # deterministic pre-filter skipped the LLM entirely
@@ -1362,8 +1362,8 @@ async def test_watcher_skips_google_data_sharing_notice_but_alerts_on_security_a
         work,
         email_raw(
             sender="Google <noreply-accounts@google.com>",
-            subject="You shared some Google Account data with Reave",
-            body="You shared some Google Account data with Reave.",
+            subject="You shared some Google Account data with Acme",
+            body="You shared some Google Account data with Acme.",
             message_id="<share@example.com>",
         ),
         email_raw(
@@ -1397,17 +1397,17 @@ async def test_watcher_skips_google_data_sharing_notice_but_alerts_on_security_a
 def test_format_mailboxes_for_prompt_lists_names_and_addresses_but_never_passwords():
     accounts = [
         make_account("Gmail", user="owner@example.com", password="gmail-secret-pw"),
-        make_account("Support", user="support@reave.example", password="support-secret-pw"),
-        make_account("Ghilman (GLIMAY)", user="ghilman@reave.example", password="glimay-secret-pw"),
+        make_account("Support", user="support@example.com", password="support-secret-pw"),
+        make_account("Owner (Acme)", user="owner@example.com", password="acme-secret-pw"),
     ]
     text = format_mailboxes_for_prompt(accounts)
     assert text.startswith(
         "CONFIGURED MAILBOXES\n"
         "- Gmail: owner@example.com\n"
-        "- Support: support@reave.example\n"
-        "- Ghilman (GLIMAY): ghilman@reave.example\n"
+        "- Support: support@example.com\n"
+        "- Owner (Acme): owner@example.com\n"
     )
-    for secret in ("gmail-secret-pw", "support-secret-pw", "glimay-secret-pw"):
+    for secret in ("gmail-secret-pw", "support-secret-pw", "acme-secret-pw"):
         assert secret not in text
     assert 'When the caller says "my Gmail", "my Support mail" or similar' in text
     assert "never ask the caller to spell out their own address" in text

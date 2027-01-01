@@ -30,6 +30,7 @@ from app.instagram import (
     InstagramWebhook,
     detect_guest_lead,
     guest_reply_text,
+    guest_system_prompt,
     outgoing_text,
     parse_direct_messages,
     send_messages_url,
@@ -52,8 +53,9 @@ VERIFY_URL = "/webhook/instagram"
 
 @pytest.fixture(autouse=True)
 def _clear_optional_instagram_env(monkeypatch):
-    """Keep URL expectations independent of any IG_ACCOUNT_ID set in the developer's shell."""
+    """Keep prompt/URL expectations independent of optional values in the developer's shell."""
     monkeypatch.delenv("IG_ACCOUNT_ID", raising=False)
+    monkeypatch.delenv("COMPANY_NAME", raising=False)
 
 
 # --------------------------------------------------------------------------- fakes and helpers
@@ -763,12 +765,15 @@ def groq_reply(content: str, status_code: int = 200) -> httpx.Response:
     )
 
 
-def guest_webhook(http, *, models: str = "", api_key: str = "gsk-guest-test", allowed: str = "") -> InstagramWebhook:
+def guest_webhook(
+    http, *, models: str = "", api_key: str = "gsk-guest-test", allowed: str = "", company: str = ""
+) -> InstagramWebhook:
     settings = SimpleNamespace(
         ig_access_token=IG_TOKEN,
         ig_guest_api_key=api_key,
         ig_guest_models=models,
         ig_allowed_sender_id=allowed,
+        company_name=company,
     )
     return InstagramWebhook(settings=settings, brain=None, http_client=http)
 
@@ -902,10 +907,14 @@ def test_guest_dm_with_live_search_reply_is_cleaned_and_capped_before_sending():
     assert history[-1] == {"role": "assistant", "content": sent_text}
 
 
-# --------------------------------------------------------------------------- guest mode: GLIMAY lead capture
-def test_guest_prompt_describes_glimay_services_and_natural_lead_questions():
+# --------------------------------------------------------------------------- guest mode: lead capture
+def test_guest_prompt_uses_neutral_wording_by_default_and_keeps_attribution():
     prompt = GUEST_SYSTEM_PROMPT.lower()
-    assert "glimay co." in prompt
+    # Attribution stays; no company is named unless COMPANY_NAME is configured.
+    assert "built by ghilman muhammad" in prompt
+    assert "owned by" not in prompt
+    assert "team behind jarvis" in prompt and "what the team offers" in prompt
+    assert guest_system_prompt("   ") == GUEST_SYSTEM_PROMPT
     for topic in ("customer support", "bpo", "outsourcing", "pricing", "hiring", "agency services"):
         assert topic in prompt
     # Asks naturally for the three follow-up details when a business inquiry comes in.
@@ -914,6 +923,17 @@ def test_guest_prompt_describes_glimay_services_and_natural_lead_questions():
     # Live browser search guidance and the no-personal-access rule are kept from before.
     assert "live internet search" in prompt and "no access to any private devices" in prompt
     # The [LEAD: ...] tag is internal and the prompt says so; Guest mode still gets no function tools.
+    assert "[lead: email=" in prompt and "never mention it to the guest" in prompt
+
+
+def test_guest_prompt_names_the_configured_company():
+    prompt = guest_system_prompt("  Acme   Co ").lower()
+    assert "built by ghilman muhammad" in prompt
+    assert "owned by acme co" in prompt
+    assert "acme co is the company behind jarvis" in prompt
+    assert "what acme co does" in prompt
+    assert "the team behind jarvis" not in prompt
+    # The rest of the guest guidance is unchanged.
     assert "[lead: email=" in prompt and "never mention it to the guest" in prompt
 
 
@@ -937,7 +957,7 @@ def test_lead_detection_finds_emails_and_business_inquiries_without_tools():
         "ali.khan@example.com", "You can reach me at Ali.Khan@Example.com.",
     )
     # A clear business inquiry without an email yet.
-    email, summary = detect_guest_lead("Do you do BPO and customer support for startups?", "GLIMAY Co. ...")
+    email, summary = detect_guest_lead("Do you do BPO and customer support for startups?", "Acme Co. ...")
     assert email == "" and "BPO" in summary and "customer support" in summary
     for question in ("pricing for my store?", "are you hiring writers?", "I need an agency for my business"):
         assert detect_guest_lead(question, "Sure, sir.")[1] == question
@@ -959,7 +979,7 @@ def test_guest_lead_alerts_the_first_owner_once_per_sender_and_email(monkeypatch
     monkeypatch.delenv("IG_GUEST_MODELS", raising=False)
     second_owner = "17841400000000002"
     tag_reply = (
-        "GLIMAY Co. runs customer support and BPO for growing businesses, sir. "
+        "Acme Co. runs customer support and BPO for growing businesses, sir. "
         "Could I get your name, business and email so the team can follow up? "
         "[LEAD: email=Zara@Example.com | summary=Needs 5 support agents for her online store]"
     )
@@ -971,7 +991,7 @@ def test_guest_lead_alerts_the_first_owner_once_per_sender_and_email(monkeypatch
         # Turn 3: a different email -> a new lead and a new alert.
         groq_reply("Noted, sir. The team will follow up at zara.sales@example.com."), graph_ok(), graph_ok(),
     )
-    webhook = guest_webhook(http, allowed=f"{SENDER}, {second_owner}")
+    webhook = guest_webhook(http, allowed=f"{SENDER}, {second_owner}", company="Acme")
 
     with caplog.at_level(logging.INFO, logger="jarvis.instagram"):
         first = asyncio.run(webhook._answer_guest(DirectMessage(
@@ -994,7 +1014,9 @@ def test_guest_lead_alerts_the_first_owner_once_per_sender_and_email(monkeypatch
     guest_dm = http.calls[1]["json"]
     assert guest_dm["recipient"] == {"id": OTHER_SENDER}
     assert "LEAD" not in guest_dm["message"]["text"].upper()
-    assert guest_dm["message"]["text"].startswith("GLIMAY Co. runs customer support and BPO")
+    assert guest_dm["message"]["text"].startswith("Acme Co. runs customer support and BPO")
+    # The system prompt sent to the guest model names the configured company.
+    assert "owned by Acme" in http.calls[0]["json"]["messages"][0]["content"]
     assert "zara@example.com" not in json.dumps(guest_dm)
     assert post_kind(http.calls[4]) == ("dm", "Thanks, sir. The team will reach out to zara@example.com shortly.")
     assert post_kind(http.calls[6]) == ("dm", "Noted, sir. The team will follow up at zara.sales@example.com.")
@@ -1006,7 +1028,7 @@ def test_guest_lead_alerts_the_first_owner_once_per_sender_and_email(monkeypatch
     assert OTHER_SENDER in alert_text
     assert "Email: zara@example.com" in alert_text
     assert "Summary: Needs 5 support agents for her online store" in alert_text
-    assert "GLIMAY" in alert_text
+    assert alert_text.startswith("New Acme guest lead, sir. ")
     assert second_alert["recipient"] == {"id": SENDER}
     assert "Email: zara.sales@example.com" in second_alert["message"]["text"]
     assert OTHER_SENDER in second_alert["message"]["text"]
@@ -1043,7 +1065,7 @@ def test_guest_lead_alert_is_skipped_without_an_owner_but_still_logged(monkeypat
 def test_guest_business_inquiry_without_email_still_alerts_the_owner(monkeypatch):
     monkeypatch.delenv("IG_ALLOWED_SENDER_ID", raising=False)
     http = RecordingHTTP(
-        groq_reply("GLIMAY Co. handles customer support and outsourcing, sir. What is your name, business and email?"),
+        groq_reply("Acme Co. handles customer support and outsourcing, sir. What is your name, business and email?"),
         graph_ok(), graph_ok(),
     )
     webhook = guest_webhook(http, models="openai/gpt-oss-20b", allowed=SENDER)
@@ -1057,6 +1079,9 @@ def test_guest_business_inquiry_without_email_still_alerts_the_owner(monkeypatch
     assert alert["recipient"] == {"id": SENDER}
     assert "Email: not shared yet" in alert["message"]["text"]
     assert "Do you outsource customer support for online stores?" in alert["message"]["text"]
+    # Without COMPANY_NAME the alert uses neutral wording and the prompt stays neutral too.
+    assert alert["message"]["text"].startswith("New guest lead, sir. ")
+    assert "the team behind jarvis" in http.calls[0]["json"]["messages"][0]["content"].lower()
     # Dedupe is per (sender_id, email): the same guest asking again without an email does not re-alert.
     http.responses.extend([groq_reply("The team can help, sir. May I have your email?"), graph_ok()])
     asyncio.run(webhook._answer_guest(DirectMessage(sender_id=OTHER_SENDER, text="pricing please?")))

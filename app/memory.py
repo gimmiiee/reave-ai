@@ -19,6 +19,8 @@ from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from .config import DEFAULT_OWNER_NAME
+
 DEFAULT_DB_NAME = "memory.db"
 DEFAULT_LIST_LIMIT = 20
 MAX_LIST_LIMIT = 100
@@ -170,15 +172,25 @@ def format_memories_for_prompt(
 
 
 # --------------------------------------------------------------------------- startup cleanup
-LEGACY_NAME_FRAGMENT = "Rilman"  # how Whisper used to mishear the caller's name
-CANONICAL_NAME_FACT = "The user's name is spelled Ghilman and pronounced Ghilmaan."
+LEGACY_NAME_FRAGMENT = "Rilman"  # legacy garbled name removed during the one-time repair
+
+
+def canonical_name_fact(owner_name: str | None = None) -> str:
+    """Return the replacement memory fact using OWNER_NAME (or the generic "Owner" default)."""
+    raw = os.getenv("OWNER_NAME", "") if owner_name is None else owner_name
+    name = " ".join(str(raw or "").split()) or DEFAULT_OWNER_NAME
+    return f"The user's name is {name}."
+
+
+CANONICAL_NAME_FACT = canonical_name_fact()
 
 
 def replace_legacy_name_memories(
     old_fragment: str = LEGACY_NAME_FRAGMENT,
-    new_fact: str = CANONICAL_NAME_FACT,
+    new_fact: str | None = None,
     *,
     db_path: str | os.PathLike[str] | None = None,
+    owner_name: str | None = None,
 ) -> int:
     """One-time startup repair: replace any fact containing "Rilman" (case-insensitive).
 
@@ -190,7 +202,7 @@ def replace_legacy_name_memories(
     if not path.exists():
         return 0  # nothing stored yet: do not create a database just to check
     needle = " ".join(str(old_fragment or "").split())
-    replacement = _clean(new_fact)
+    replacement = _clean(new_fact if new_fact is not None else canonical_name_fact(owner_name))
     if not needle or not replacement:
         return 0
     pattern = _like_pattern(needle)

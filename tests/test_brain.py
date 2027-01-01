@@ -397,7 +397,7 @@ async def test_reminder_opener_retries_once_on_rate_limit_then_uses_the_llm_line
         calls.append(json.loads(request.content))
         if len(calls) == 1:
             return httpx.Response(429, json={"error": {"message": "Rate limit reached"}})
-        return chat_response("Hey Ghilmaan, time to take your medicine.")
+        return chat_response("Hey Owner, time to take your medicine.")
 
     import app.brain as brain_module
 
@@ -407,7 +407,7 @@ async def test_reminder_opener_retries_once_on_rate_limit_then_uses_the_llm_line
     monkeypatch.setattr(brain_module.asyncio, "sleep", fake_sleep)
     brain = make_brain(handler)
     opener = await brain.compose_reminder_opener("take your medicine", now=REMINDER_NOW)
-    assert opener == "Hey Ghilmaan, time to take your medicine."
+    assert opener == "Hey Owner, time to take your medicine."
     assert len(calls) == 2
     assert sleeps == [2.0]
 
@@ -1731,19 +1731,19 @@ async def test_system_notes_in_call_history_are_merged_into_the_system_prompt():
 
     def handler(request: httpx.Request) -> httpx.Response:
         seen.append(json.loads(request.content))
-        return chat_response("I called to remind you about your medicine, Ghilmaan.")
+        return chat_response("I called to remind you about your medicine, Owner.")
 
     brain = make_brain(handler)
     note = (
-        "You placed this outbound call to remind Ghilmaan about: 'take your medicine'. "
-        "You already opened the call by saying: 'Hey Ghilmaan, just a quick nudge.'"
+        "You placed this outbound call to remind Owner about: 'take your medicine'. "
+        "You already opened the call by saying: 'Hey Owner, just a quick nudge.'"
     )
     history = [
         {"role": "system", "content": note},
-        {"role": "assistant", "content": "Hey Ghilmaan, just a quick nudge."},
+        {"role": "assistant", "content": "Hey Owner, just a quick nudge."},
     ]
     reply = await brain.reply(history, "why did you call?")
-    assert reply == "I called to remind you about your medicine, Ghilmaan."
+    assert reply == "I called to remind you about your medicine, Owner."
     payload = seen[0]
     # The note is sent as part of the single leading system prompt, never as a mid-chat system turn.
     assert [message["role"] for message in payload["messages"]] == ["system", "assistant", "user"]
@@ -1751,7 +1751,7 @@ async def test_system_notes_in_call_history_are_merged_into_the_system_prompt():
     assert system.startswith(SYSTEM_PROMPT)
     assert note in system
     assert system.index(note) < system.index("\n\nCURRENT DATE AND TIME\n")
-    assert payload["messages"][1] == {"role": "assistant", "content": "Hey Ghilmaan, just a quick nudge."}
+    assert payload["messages"][1] == {"role": "assistant", "content": "Hey Owner, just a quick nudge."}
     assert payload["messages"][2] == {"role": "user", "content": "why did you call?"}
     # The caller's history is left untouched by the brain.
     assert history[0] == {"role": "system", "content": note}
@@ -1768,11 +1768,11 @@ async def test_compose_reminder_opener_sends_message_and_pkt_time_to_groq():
 
     def handler(request: httpx.Request) -> httpx.Response:
         seen.append((request.url.path, json.loads(request.content)))
-        return chat_response('  "Hey Ghilmaan, just a quick nudge to take your medicine."  ')
+        return chat_response('  "Hey Owner, just a quick nudge to take your medicine."  ')
 
     brain = make_brain(handler)
     opener = await brain.compose_reminder_opener("take your medicine", now=REMINDER_NOW)
-    assert opener == "Hey Ghilmaan, just a quick nudge to take your medicine."
+    assert opener == "Hey Owner, just a quick nudge to take your medicine."
     path, payload = seen[0]
     assert path == "/openai/v1/chat/completions"
     assert payload["model"] == "openai/gpt-oss-20b"
@@ -1796,17 +1796,17 @@ def test_reminder_call_instruction_matches_the_brief():
         "spoken sentence that includes 'sir', for example 'Just a quick nudge, sir: take your medicine' (no robotic "
         "'Reminder:' prefix, vary your wording naturally each time, and no markdown or symbols)."
     )
-    assert "Ghilmaan" not in REMINDER_CALL_INSTRUCTION and "Ghilman" not in REMINDER_CALL_INSTRUCTION
+    assert "Owner" not in REMINDER_CALL_INSTRUCTION
     assert "'sir'" in REMINDER_CALL_INSTRUCTION and "Just a quick nudge, sir" in REMINDER_CALL_INSTRUCTION
 
 
 async def test_compose_reminder_opener_cleans_markup_and_defaults_to_now():
     def handler(request: httpx.Request) -> httpx.Response:
-        return chat_response("**Hey Ghilmaan!** Time to [take a break](https://example.com/x) " + SUN)
+        return chat_response("**Hey Owner!** Time to [take a break](https://example.com/x) " + SUN)
 
     brain = make_brain(handler)
     opener = await brain.compose_reminder_opener("take a break today")
-    assert opener == "Hey Ghilmaan! Time to take a break"
+    assert opener == "Hey Owner! Time to take a break"
     assert "**" not in opener and "http" not in opener and SUN not in opener
 
 
@@ -1818,7 +1818,7 @@ async def test_compose_reminder_opener_uses_casual_fallback_on_failure_or_empty_
     fallback = await brain.compose_reminder_opener("take your medicine", now=REMINDER_NOW)
     assert fallback == reminder_fallback_opener("take your medicine")
     assert fallback == "Just a quick nudge, sir: take your medicine."
-    assert "Reminder:" not in fallback and "Ghilmaan" not in fallback
+    assert "Reminder:" not in fallback and "Owner" not in fallback
 
     for content in ("   ", '{"opener": "hi"}', '{"opener": "hi"} trailing'):
         brain = make_brain(lambda request, content=content: chat_response(content))
@@ -1828,7 +1828,7 @@ async def test_compose_reminder_opener_uses_casual_fallback_on_failure_or_empty_
 
 
 async def test_compose_reminder_opener_keeps_the_line_short():
-    long_line = "Hey Ghilmaan, this is a very long opener. " * 12
+    long_line = "Hey Owner, this is a very long opener. " * 12
 
     def handler(request: httpx.Request) -> httpx.Response:
         return chat_response(long_line)
@@ -1901,7 +1901,7 @@ def test_email_call_instruction_matches_the_brief():
         "what they want, for example 'Quick heads-up, sir: Ali emailed your Work inbox about dinner tonight' "
         "(no robotic prefix, vary your wording naturally each time, and no markdown, symbols or email addresses)."
     )
-    assert "Ghilmaan" not in EMAIL_CALL_INSTRUCTION and "Ghilman" not in EMAIL_CALL_INSTRUCTION
+    assert "Owner" not in EMAIL_CALL_INSTRUCTION
     assert "Quick heads-up, sir" in EMAIL_CALL_INSTRUCTION
 
 
@@ -1910,14 +1910,14 @@ async def test_compose_email_opener_sends_details_and_pkt_time_to_groq():
 
     def handler(request: httpx.Request) -> httpx.Response:
         seen.append((request.url.path, json.loads(request.content)))
-        return chat_response('  "Hey Ghilmaan, Ali just emailed your Work inbox about dinner tonight."  ')
+        return chat_response('  "Hey Owner, Ali just emailed your Work inbox about dinner tonight."  ')
 
     brain = make_brain(handler)
     opener = await brain.compose_email_opener(
         "Ali asked if you are free for dinner tonight.",
         mailbox="Work", sender="Ali Khan <ali@example.com>", subject="Dinner tonight?", now=REMINDER_NOW,
     )
-    assert opener == "Hey Ghilmaan, Ali just emailed your Work inbox about dinner tonight."
+    assert opener == "Hey Owner, Ali just emailed your Work inbox about dinner tonight."
     path, payload = seen[0]
     assert path == "/openai/v1/chat/completions"
     assert payload["model"] == "openai/gpt-oss-20b"
@@ -1942,11 +1942,11 @@ async def test_compose_email_opener_cleans_markup_and_defaults_blank_details():
 
     def handler(request: httpx.Request) -> httpx.Response:
         seen.append(json.loads(request.content))
-        return chat_response("**Hey Ghilmaan!** Check your [Work inbox](https://mail.example.com/x) " + SUN)
+        return chat_response("**Hey Owner!** Check your [Work inbox](https://mail.example.com/x) " + SUN)
 
     brain = make_brain(handler)
     opener = await brain.compose_email_opener("  Ali   asked about dinner.  ", mailbox=" Work\nMailbox ")
-    assert opener == "Hey Ghilmaan! Check your Work inbox"
+    assert opener == "Hey Owner! Check your Work inbox"
     assert "**" not in opener and "http" not in opener and SUN not in opener
     user = seen[0]["messages"][1]["content"]
     assert 'Mailbox: "Work Mailbox"' in user
@@ -1961,7 +1961,7 @@ async def test_compose_email_opener_uses_casual_fallback_on_failure_or_empty_rep
     fallback = email_fallback_opener("Work", sender, summary)
     assert fallback == "Quick heads-up, sir, from your Work mailbox: Ali asked if you are free for dinner tonight."
     assert fallback.startswith("Quick heads-up, sir") and len(fallback) <= MAX_EMAIL_OPENER_CHARS
-    assert "Ghilmaan" not in fallback
+    assert "Owner" not in fallback
 
     def unauthorized(request: httpx.Request) -> httpx.Response:
         return httpx.Response(401, json={"error": {"message": "Invalid API Key"}})
@@ -1983,7 +1983,7 @@ async def test_compose_email_opener_uses_casual_fallback_on_failure_or_empty_rep
 
 
 async def test_compose_email_opener_keeps_the_line_short_and_retries_once_on_rate_limit(monkeypatch):
-    long_line = "Hey Ghilmaan, an important email just arrived from Ali. " * 12
+    long_line = "Hey Owner, an important email just arrived from Ali. " * 12
 
     def long_handler(request: httpx.Request) -> httpx.Response:
         return chat_response(long_line)
@@ -1999,7 +1999,7 @@ async def test_compose_email_opener_keeps_the_line_short_and_retries_once_on_rat
         calls.append(json.loads(request.content))
         if len(calls) == 1:
             return httpx.Response(429, json={"error": {"message": "Rate limit reached"}})
-        return chat_response("Hey Ghilmaan, Ali emailed your inbox about dinner tonight.")
+        return chat_response("Hey Owner, Ali emailed your inbox about dinner tonight.")
 
     import app.brain as brain_module
 
@@ -2009,7 +2009,7 @@ async def test_compose_email_opener_keeps_the_line_short_and_retries_once_on_rat
     monkeypatch.setattr(brain_module.asyncio, "sleep", fake_sleep)
     brain = make_brain(rate_limited_handler)
     opener = await brain.compose_email_opener("Ali asked about dinner.", mailbox="Work", now=REMINDER_NOW)
-    assert opener == "Hey Ghilmaan, Ali emailed your inbox about dinner tonight."
+    assert opener == "Hey Owner, Ali emailed your inbox about dinner tonight."
     assert len(calls) == 2 and sleeps == [2.0]
 
 
@@ -2066,14 +2066,14 @@ async def test_reply_can_call_send_email_and_speaks_the_tool_result(monkeypatch)
 
     brain = make_brain(handler)
     note = (
-        "You placed this outbound call because an important email just arrived in Ghilmaan's Work mailbox. "
+        "You placed this outbound call because an important email just arrived in Owner's Work mailbox. "
         "It is from Ali Khan <ali@example.com>, subject 'Dinner tonight?', message ID <abc123@example.com>. "
         "Summary: Ali asked if you are free for dinner tonight. You already opened the call by saying: "
-        "'Hey Ghilmaan, Ali emailed about dinner.'"
+        "'Hey Owner, Ali emailed about dinner.'"
     )
     history = [
         {"role": "system", "content": note},
-        {"role": "assistant", "content": "Hey Ghilmaan, Ali emailed about dinner."},
+        {"role": "assistant", "content": "Hey Owner, Ali emailed about dinner."},
     ]
     reply = await brain.reply(history, "yes reply and tell him eight works")
     assert reply == "Sent, sir."
@@ -2096,8 +2096,8 @@ async def test_system_prompt_lists_configured_mailboxes_without_passwords(monkey
 
     monkeypatch.setenv("EMAIL_ACCOUNTS_JSON", json.dumps([
         {"name": "Gmail", "imap_host": "imap.gmail.com", "user": "owner@example.com", "pass": "gmail-app-password"},
-        {"name": "Support", "imap_host": "imap.support.example", "user": "support@reave.example", "pass": "support-app-password"},
-        {"name": "Ghilman (GLIMAY)", "imap_host": "imap.glimay.example", "user": "ghilman@glimay.example", "pass": "glimay-app-password"},
+        {"name": "Support", "imap_host": "imap.support.example", "user": "support@example.com", "pass": "support-app-password"},
+        {"name": "Owner (Acme)", "imap_host": "imap.acme.example", "user": "owner@example.com", "pass": "acme-app-password"},
     ]))
     brain = make_brain(handler)
     await brain.reply([{"role": "system", "content": "CALL NOTE"}], "check my gmail")
@@ -2111,13 +2111,13 @@ async def test_system_prompt_lists_configured_mailboxes_without_passwords(monkey
     assert system.index("\n\nCALL NOTE") < block < system.index("\n\nCURRENT DATE AND TIME\n")
     for line in (
         "- Gmail: owner@example.com",
-        "- Support: support@reave.example",
-        "- Ghilman (GLIMAY): ghilman@glimay.example",
+        "- Support: support@example.com",
+        "- Owner (Acme): owner@example.com",
     ):
         assert line in system[block:]
     assert "never ask the caller to spell out their own address" in system[block:]
     # Passwords and server details never reach the model.
-    for secret in ("gmail-app-password", "support-app-password", "glimay-app-password", "app-password", "imap.gmail.com"):
+    for secret in ("gmail-app-password", "support-app-password", "acme-app-password", "app-password", "imap.gmail.com"):
         assert secret not in system
     assert "app-password" not in json.dumps(seen[0])
 

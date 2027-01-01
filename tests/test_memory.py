@@ -149,9 +149,9 @@ def test_replace_legacy_name_memory_replaces_rilman_fact(tmp_path):
     facts = [row["fact"] for row in memory.list_memories(db_path=path)]
     assert facts == [
         "The caller likes mangoes.",
-        "The user's name is spelled Ghilman and pronounced Ghilmaan.",
+        "The user's name is Owner.",
     ]
-    assert memory.CANONICAL_NAME_FACT == "The user's name is spelled Ghilman and pronounced Ghilmaan."
+    assert memory.CANONICAL_NAME_FACT == "The user's name is Owner."
     assert memory.format_memories_for_prompt(db_path=path).count("Rilman") == 0
 
 
@@ -196,6 +196,20 @@ def test_replace_legacy_name_memory_noop_cases(tmp_path, monkeypatch):
     memory.save_memory("Old note: Rilman called.", db_path=tmp_path / "env.db")
     assert memory.replace_legacy_name_memories() == 1
     assert [row["fact"] for row in memory.list_memories()] == [memory.CANONICAL_NAME_FACT]
+
+
+def test_canonical_name_fact_uses_owner_name(tmp_path, monkeypatch):
+    assert memory.canonical_name_fact("  Ada   Lovelace ") == "The user's name is Ada Lovelace."
+    assert memory.canonical_name_fact("   ") == "The user's name is Owner."
+    monkeypatch.setenv("OWNER_NAME", "Grace Hopper")
+    assert memory.canonical_name_fact() == "The user's name is Grace Hopper."
+
+    path = db(tmp_path)
+    memory.save_memory("Old note: Rilman called.", db_path=path)
+    assert memory.replace_legacy_name_memories(db_path=path, owner_name="  Ada   Lovelace ") == 1
+    assert [row["fact"] for row in memory.list_memories(db_path=path)] == [
+        "The user's name is Ada Lovelace."
+    ]
 
 
 # --------------------------------------------------------------------------- reminders

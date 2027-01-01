@@ -24,7 +24,8 @@ def test_settings_from_env_defaults():
     assert settings.sip_effective_port == 5061
     assert settings.user_sip_uri == "sip:owner@sip.linphone.org"
     assert settings.owner_name == DEFAULT_OWNER_NAME == "Owner"
-    assert settings.fish_voice_id == "88b183bfbdda44a09ad4474712b967f4"
+    assert settings.company_name == ""
+    assert settings.fish_voice_id == "2a035e6978154969b6a90e88f599e982"
     assert settings.fish_model == "s3-pro-free"
     assert settings.groq_chat_model == "openai/gpt-oss-20b"
     assert settings.groq_stt_model == "whisper-large-v3-turbo"
@@ -204,6 +205,12 @@ def test_owner_name_defaults_and_is_configurable():
     assert make_settings(OWNER_NAME="").owner_name == "Owner"
     assert make_settings(OWNER_NAME="   ").owner_name == "Owner"
     assert make_settings(OWNER_NAME="  Ada   Lovelace ").owner_name == "Ada Lovelace"
+
+
+def test_company_name_defaults_blank_and_is_configurable():
+    assert make_settings().company_name == ""
+    assert make_settings(COMPANY_NAME="   ").company_name == ""
+    assert make_settings(COMPANY_NAME="  Acme   Co ").company_name == "Acme Co"
 
 
 def test_ack_can_be_enabled_explicitly():

@@ -617,7 +617,7 @@ async def test_outbound_call_speaks_initial_message_first():
 
 async def test_outbound_opener_is_kept_as_context_for_the_callers_reply():
     settings = fast_settings()
-    opener = "Hey Ghilmaan, just a quick nudge to take your medicine."
+    opener = "Hey Owner, just a quick nudge to take your medicine."
     reply = "Done, sir. I'll remind you again in ten minutes."
     tts = FakeTTS(seconds=0.25, tags={opener: TAG_GREETING, reply: TAG_REPLY})
     brain = FakeBrain(transcripts=["snooze it 10 minutes"], replies=[reply])
@@ -655,8 +655,8 @@ async def test_outbound_opener_is_kept_as_context_for_the_callers_reply():
 async def test_outbound_reminder_call_starts_with_the_exact_reminder_note():
     settings = fast_settings()
     reminder = "take your medicine"
-    opener = "Hey Ghilmaan, just a quick nudge to take your medicine."
-    reply = "I called to remind you about your medicine, Ghilmaan, because you asked me to."
+    opener = "Hey Owner, just a quick nudge to take your medicine."
+    reply = "I called to remind you about your medicine, Owner, because you asked me to."
     tts = FakeTTS(seconds=0.25, tags={opener: TAG_GREETING, reply: TAG_REPLY})
     brain = FakeBrain(transcripts=["why did you call?"], replies=[reply])
     h = Harness(
@@ -667,7 +667,7 @@ async def test_outbound_reminder_call_starts_with_the_exact_reminder_note():
     assert tts.calls == [opener]  # the opener is still the first and only line spoken
 
     expected_note = (
-        "You placed this outbound call to remind Ghilmaan about: 'take your medicine'. "
+        "You placed this outbound call to remind Owner about: 'take your medicine'. "
         f"You already opened the call by saying: '{opener}'."
     )
     assert outbound_reminder_context(reminder, opener) == expected_note
@@ -699,7 +699,7 @@ async def test_outbound_reminder_call_starts_with_the_exact_reminder_note():
 async def test_outbound_reminder_note_survives_history_trimming():
     settings = fast_settings(MAX_HISTORY_MESSAGES="2")
     reminder = "call Ali"
-    opener = "Hey Ghilmaan, quick nudge to call Ali."
+    opener = "Hey Owner, quick nudge to call Ali."
     tts = FakeTTS(seconds=0.2, tags={opener: TAG_GREETING, "A1": TAG_REPLY, "A2": TAG_REPLY_2})
     brain = FakeBrain(transcripts=["Q1", "Q2"], replies=["A1", "A2"])
     h = Harness(
@@ -734,7 +734,7 @@ EMAIL_RECORD = {
     "important": True,
     "summary": "Ali asked if you are free for dinner tonight.",
 }
-EMAIL_OPENER = "Hey Ghilmaan, Ali emailed about dinner tonight."
+EMAIL_OPENER = "Hey Owner, Ali emailed about dinner tonight."
 
 
 async def test_outbound_email_call_starts_with_the_exact_email_note():
@@ -752,11 +752,11 @@ async def test_outbound_email_call_starts_with_the_exact_email_note():
     assert tts.calls == [opener]  # the LLM-written opener is spoken first via TTS
 
     expected_note = (
-        "You placed this outbound call because an important email just arrived in Ghilmaan's Work mailbox. "
+        "You placed this outbound call because an important email just arrived in Owner's Work mailbox. "
         "It is from Ali Khan <ali@example.com>, subject 'Dinner tonight?', message ID <abc123@example.com>. "
         "Summary: Ali asked if you are free for dinner tonight. "
         f"You already opened the call by saying: '{opener}'. "
-        "If Ghilmaan asks who sent it, tell him the sender and the summary; if he asks you to reply, compose the "
+        "If Owner asks who sent it, tell him the sender and the summary; if he asks you to reply, compose the "
         "email with send_email from the Work mailbox and pass in_reply_to as the message ID <abc123@example.com>."
     )
     assert outbound_email_context(record, opener) == expected_note
@@ -826,17 +826,41 @@ async def test_outbound_email_context_cleans_whitespace_and_falls_back_on_missin
         "message_id": " <id@example.com> ",
         "summary": "Ali asked   about dinner.",
     }
-    note = outbound_email_context(record, "  Hey   Ghilmaan,   check your mail.\n")
-    assert "in Ghilmaan's Work Mailbox mailbox." in note
+    note = outbound_email_context(record, "  Hey   Owner,   check your mail.\n")
+    assert "in Owner's Work Mailbox mailbox." in note
     assert "It is from Ali Khan, subject 'Dinner tonight?', message ID <id@example.com>." in note
     assert "Summary: Ali asked about dinner." in note
-    assert "You already opened the call by saying: 'Hey Ghilmaan, check your mail.'." in note
+    assert "You already opened the call by saying: 'Hey Owner, check your mail.'." in note
     assert "send_email from the Work Mailbox mailbox and pass in_reply_to as the message ID <id@example.com>" in note
 
     sparse = outbound_email_context({}, "")
-    assert "in Ghilmaan's inbox mailbox." in sparse
+    assert "in Owner's inbox mailbox." in sparse
     assert "It is from unknown sender, subject '(no subject)', message ID unknown." in sparse
     assert outbound_email_context("not a dict", None).startswith("You placed this outbound call")
+
+
+async def test_outbound_context_uses_configured_owner_name():
+    settings = fast_settings(OWNER_NAME="Ada Lovelace")
+    reminder = "take your medicine"
+    opener = "Hey Ada, just a quick nudge."
+    tts = FakeTTS(seconds=0.2, tags={opener: TAG_GREETING})
+    brain = FakeBrain()
+    h = Harness(
+        settings, brain, tts, direction="outbound", initial_message=opener, reminder_message=reminder
+    )
+    await h.start()
+    assert await h.wait_listening()
+    await h.stop()
+    expected = (
+        "You placed this outbound call to remind Ada Lovelace about: 'take your medicine'. "
+        "You already opened the call by saying: 'Hey Ada, just a quick nudge.'."
+    )
+    assert h.session.history[0] == {"role": "system", "content": expected}
+    assert outbound_reminder_context(reminder, opener, "  Ada   Lovelace ") == expected
+    assert "Ada Lovelace's Work mailbox." in outbound_email_context(EMAIL_RECORD, opener, "Ada Lovelace")
+    assert "If Ada Lovelace asks who sent it" in outbound_email_context(EMAIL_RECORD, opener, "Ada Lovelace")
+    # Blank names fall back to the generic persona.
+    assert outbound_reminder_context(reminder, opener, "   ") == outbound_reminder_context(reminder, opener)
 
 
 async def test_inbound_greeting_is_not_treated_as_an_outbound_opener():

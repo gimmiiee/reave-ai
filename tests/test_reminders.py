@@ -37,7 +37,7 @@ class FakeSip:
 
 
 class FakeOpenerBrain:
-    def __init__(self, opener: str = "Hey Ghilmaan, just a quick nudge about your medicine.", error=None, gate=None) -> None:
+    def __init__(self, opener: str = "Hey Owner, just a quick nudge about your medicine.", error=None, gate=None) -> None:
         self.opener = opener
         self.error = error
         self.gate = gate
@@ -79,7 +79,7 @@ async def test_tick_marks_done_and_places_call_with_llm_written_opener(tmp_path)
     # The spoken line is the LLM opener; the original reminder text rides along for the call's history note.
     assert sip.calls == [(
         "sip:owner@sip.linphone.org",
-        "Hey Ghilmaan, just a quick nudge about your medicine.",
+        "Hey Owner, just a quick nudge about your medicine.",
         "take your medicine",
     )]
     assert brain.calls == [("take your medicine", now)]
@@ -160,7 +160,7 @@ async def test_llm_failure_or_blank_opener_falls_back_but_still_calls(tmp_path):
         "take your medicine",
     )]
     assert sip.calls[0][1] == reminder_fallback_opener("take your medicine")
-    assert "Reminder:" not in sip.calls[0][1] and "Ghilmaan" not in sip.calls[0][1]
+    assert "Reminder:" not in sip.calls[0][1] and "Owner" not in sip.calls[0][1]
 
     for blank in ("", "   "):
         memory.save_reminder("call the dentist", "2026-12-29T21:30")
@@ -180,7 +180,7 @@ async def test_target_uri_comes_from_settings(tmp_path):
     assert await scheduler.tick() == "take your medicine"
     assert sip.calls[0] == (
         "sip:friend@sip.linphone.org",
-        "Hey Ghilmaan, just a quick nudge about your medicine.",
+        "Hey Owner, just a quick nudge about your medicine.",
         "take your medicine",
     )
 

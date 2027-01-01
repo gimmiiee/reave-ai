@@ -45,7 +45,7 @@ async def run(settings: Settings) -> None:
 
     # One-time repair: replace any memory saved with the old "Rilman" mishearing of the caller's name.
     try:
-        replaced = memory.replace_legacy_name_memories()
+        replaced = memory.replace_legacy_name_memories(owner_name=settings.owner_name)
     except Exception:
         logger.exception("Long-term memory startup cleanup failed; continuing without it")
     else:

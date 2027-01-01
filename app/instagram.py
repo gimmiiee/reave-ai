@@ -53,24 +53,50 @@ def send_messages_url(account_id: str | None = None) -> str:
 
 GROQ_CHAT_COMPLETIONS_URL = "https://api.groq.com/openai/v1/chat/completions"
 DEFAULT_GUEST_MODELS = ("openai/gpt-oss-120b", "openai/gpt-oss-20b")
-GUEST_SYSTEM_PROMPT = (
-    "You are JARVIS, an AI assistant built by Ghilman Muhammad and owned by GLIMAY Co., "
-    "replying over Instagram Direct Messages. Keep replies friendly, clear, concise, and under "
-    "800 characters. Use your live internet search whenever a question needs current "
-    "information, then answer in your own words. Write plain text only: never include links, "
-    "URLs, source lists or citations. You have no access to any private devices, files, emails, "
-    "or personal accounts.\n\n"
-    "GLIMAY Co. is the company behind JARVIS and works with businesses on customer support, "
-    "BPO/outsourcing, and AI and digital agency services. When a guest asks about customer "
-    "support, BPO, outsourcing, pricing, hiring, or agency services for their business, briefly "
-    "explain what GLIMAY Co. does and naturally ask for their name, their business or website, "
-    "and their email so the team can follow up. Never invent prices or promises; say the team "
-    "will share the details. Keep it short and conversational, never pushy.\n\n"
-    "Hidden note (never mention it to the guest): when the guest shares an email or asks about "
-    "services for their business, end your reply with one tag on its own in exactly this form: "
-    "[LEAD: email=<their email, or none> | summary=<one short line about what they need>]. "
-    "Omit the tag for ordinary chat."
-)
+def guest_system_prompt(company_name: str = "") -> str:
+    """Build the Guest-mode system prompt, optionally naming the company behind JARVIS."""
+    company = " ".join(str(company_name or "").split())
+    if company:
+        attribution = (
+            "You are JARVIS, an AI assistant built by Ghilman Muhammad and owned by "
+            f"{company}, replying over Instagram Direct Messages."
+        )
+        company_para = (
+            f"{company} is the company behind JARVIS and works with businesses on customer "
+            "support, BPO/outsourcing, and AI and digital agency services. When a guest asks "
+            "about customer support, BPO, outsourcing, pricing, hiring, or agency services for "
+            f"their business, briefly explain what {company} does and naturally ask for their "
+            "name, their business or website, and their email so the team can follow up. Never "
+            "invent prices or promises; say the team will share the details. Keep it short and "
+            "conversational, never pushy."
+        )
+    else:
+        attribution = (
+            "You are JARVIS, an AI assistant built by Ghilman Muhammad, replying over Instagram "
+            "Direct Messages."
+        )
+        company_para = (
+            "The team behind JARVIS works with businesses on customer support, BPO/outsourcing, "
+            "and AI and digital agency services. When a guest asks about customer support, BPO, "
+            "outsourcing, pricing, hiring, or agency services for their business, briefly explain "
+            "what the team offers and naturally ask for their name, their business or website, "
+            "and their email so the team can follow up. Never invent prices or promises; say the "
+            "team will share the details. Keep it short and conversational, never pushy."
+        )
+    return (
+        f"{attribution} Keep replies friendly, clear, concise, and under 800 characters. Use "
+        "your live internet search whenever a question needs current information, then answer "
+        "in your own words. Write plain text only: never include links, URLs, source lists or "
+        "citations. You have no access to any private devices, files, emails, or personal "
+        f"accounts.\n\n{company_para}\n\n"
+        "Hidden note (never mention it to the guest): when the guest shares an email or asks "
+        "about services for their business, end your reply with one tag on its own in exactly "
+        "this form: [LEAD: email=<their email, or none> | summary=<one short line about what "
+        "they need>]. Omit the tag for ordinary chat."
+    )
+
+
+GUEST_SYSTEM_PROMPT = guest_system_prompt()
 # Default per-sender hourly Guest limit; override with IG_GUEST_RATE_LIMIT (or the
 # ig_guest_rate_limit settings attribute). Anything unset or invalid falls back to 30/hour.
 GUEST_RATE_LIMIT_MAX = 30
@@ -235,7 +261,7 @@ def guest_reply_text(text: Any, limit: int = MAX_GUEST_REPLY_CHARS) -> str:
 
 @dataclass(frozen=True)
 class GuestLead:
-    """A possible GLIMAY Co. business lead spotted in one guest exchange."""
+    """A possible business lead spotted in one guest exchange."""
 
     sender_id: str
     email: str
@@ -292,7 +318,7 @@ def _clean_email(text: Any) -> str:
 def detect_guest_lead(
     guest_text: Any, reply_text: Any = "", *, fields: dict[str, str] | None = None
 ) -> tuple[str, str]:
-    """Detect a GLIMAY lead in one guest exchange without any tool access.
+    """Detect a business lead in one guest exchange without any tool access.
 
     Returns (email, summary); ("", "") means no lead. A lead is either an email shared by the
     guest (or captured by the model in a [LEAD: ...] tag or repeated in the reply) or a clear
@@ -359,6 +385,11 @@ class InstagramWebhook:
             if sender_id not in ordered:
                 ordered.append(sender_id)
         return tuple(ordered)
+
+    @property
+    def company_name(self) -> str:
+        raw = getattr(self._settings, "company_name", "") or os.getenv("COMPANY_NAME", "")
+        return " ".join(str(raw or "").split())
 
     @property
     def guest_api_key(self) -> str:
@@ -558,11 +589,13 @@ class InstagramWebhook:
                 "Guest lead from %s not alerted (no owner ID configured in IG_ALLOWED_SENDER_ID)", message.sender_id
             )
             return True
+        company = self.company_name
+        alert_title = f"New {company} guest lead, sir.\n" if company else "New guest lead, sir.\n"
         alert = (
-            "New GLIMAY guest lead, sir.\n"
-            f"Guest: {message.sender_id}\n"
-            f"Email: {email or 'not shared yet'}\n"
-            f"Summary: {summary}"
+            alert_title
+            + f"Guest: {message.sender_id}\n"
+            + f"Email: {email or 'not shared yet'}\n"
+            + f"Summary: {summary}"
         )
         await self.send_message(owner_id, alert)
         return True
@@ -620,7 +653,7 @@ class InstagramWebhook:
         self, history: list[dict[str, str]], user_text: str
     ) -> tuple[str, dict[str, str]]:
         """Ask the guest models (gpt-oss first) and return (clean_text, lead_tag_fields)."""
-        messages = [{"role": "system", "content": GUEST_SYSTEM_PROMPT}]
+        messages = [{"role": "system", "content": guest_system_prompt(self.company_name)}]
         messages.extend(dict(item) for item in history)
         messages.append({"role": "user", "content": user_text})
 

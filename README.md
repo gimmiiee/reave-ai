@@ -128,7 +128,7 @@ Set `IG_ACCESS_TOKEN` and `IG_VERIFY_TOKEN` to enable the webhook at `GET/POST /
 
 Replies are sent to `https://graph.facebook.com/v27.0/me/messages`, or to `https://graph.facebook.com/v27.0/<IG_ACCOUNT_ID>/messages` when `IG_ACCOUNT_ID` is set. Set `IG_ACCOUNT_ID` if your access token is scoped to an account-specific URL.
 
-Guest mode is optional: setting `IG_GUEST_API_KEY` lets JARVIS answer DMs from senders outside `IG_ALLOWED_SENDER_ID` with a separate Groq key. `IG_GUEST_MODELS` and `IG_GUEST_RATE_LIMIT` tune the guest models and per-sender hourly limit.
+Guest mode is optional: setting `IG_GUEST_API_KEY` lets JARVIS answer DMs from senders outside `IG_ALLOWED_SENDER_ID` with a separate Groq key. `IG_GUEST_MODELS` and `IG_GUEST_RATE_LIMIT` tune the guest models and per-sender hourly limit. Set `COMPANY_NAME` to name the company in the guest persona and lead alerts; when it is blank, neutral wording is used.
 
 ### Gemini chat fallback
 
@@ -143,7 +143,7 @@ Set `GEMINI_API_KEY` to let chat turns switch to Gemini's OpenAI-compatible endp
 | `SIP_PASSWORD` | required | JARVIS SIP account password |
 | `USER_SIP_URI` | required | The owner's SIP URI; `POST /call` rings this address |
 | `TARGET_SIP_URI` | `USER_SIP_URI` when blank | Who reminder and email announcement calls ring |
-| `OWNER_NAME` | `Owner` | Optional name used in the Whisper hint and persona prompt; not read aloud by default |
+| `OWNER_NAME` | `Owner` | Optional caller name used in prompts, outbound call context, and memory repair; not read aloud by default |
 | `SIP_TRANSPORT` | `tls` | `tls`, `tcp`, or `udp` |
 | `SIP_PORT` | `0` (auto) | Override only for a non-default provider |
 | `SIP_REGISTRAR_URI` | auto | Override the registrar URI |
@@ -159,7 +159,7 @@ Set `GEMINI_API_KEY` to let chat turns switch to Gemini's OpenAI-compatible endp
 | `GEMINI_API_KEY` | unset | Optional Gemini key enabling chat fallback when all Groq chat models are rate-limited |
 | `GEMINI_BASE_URL` | `https://generativelanguage.googleapis.com/v1beta/openai/` | Gemini OpenAI-compatible endpoint |
 | `FISH_API_KEY` | required | Fish Audio key for text-to-speech |
-| `FISH_VOICE_ID` | `88b183bfbdda44a09ad4474712b967f4` | Fish Audio voice |
+| `FISH_VOICE_ID` | `2a035e6978154969b6a90e88f599e982` | Fish Audio voice |
 | `FISH_MODEL` | `s3-pro-free` | Fish Audio model |
 | `FISH_FORMAT` | `wav` | `wav` or `mp3` (both converted with ffmpeg) |
 | `PC_BRIDGE_URL` | unset | Optional bridge action endpoint, e.g. `https://laptop.example/action` |
@@ -176,6 +176,7 @@ Set `GEMINI_API_KEY` to let chat turns switch to Gemini's OpenAI-compatible endp
 | `IG_GUEST_API_KEY` | unset | Optional separate Groq key enabling guest-mode DM replies |
 | `IG_GUEST_MODELS` | guest default chain | Optional comma-separated models for guest DMs |
 | `IG_GUEST_RATE_LIMIT` | `30` | Guest DMs allowed per sender per hour |
+| `COMPANY_NAME` | unset | Optional company name in the Instagram guest persona and lead alerts |
 | `TRIGGER_SECRET` | required | Checked against `X-Trigger-Secret` on `POST /call` |
 | `HTTP_HOST` | `0.0.0.0` | HTTP bind address |
 | `HTTP_PORT` | `8080` | HTTP port |

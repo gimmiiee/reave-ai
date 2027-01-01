@@ -20,7 +20,7 @@ REQUIRED_ENV = {
     "USER_SIP_URI": "sip:owner@sip.linphone.org",
     "GROQ_API_KEY": "gsk_test",
     "FISH_API_KEY": "fish_test",
-    "FISH_VOICE_ID": "88b183bfbdda44a09ad4474712b967f4",
+    "FISH_VOICE_ID": "2a035e6978154969b6a90e88f599e982",
     "FISH_MODEL": "s3-pro-free",
     "TRIGGER_SECRET": "trigger-secret",
 }

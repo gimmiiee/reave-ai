@@ -17,6 +17,7 @@ from typing import Any, Awaitable, Callable
 
 from .audio import FRAME_BYTES, AudioBridge
 from .brain import FALLBACK_REPLY, BrainError, clean_reply
+from .config import DEFAULT_OWNER_NAME
 from .memory import format_memories_for_prompt
 from .tts import TTSError
 from .vad import BurstDetector, Utterance, UtteranceDetector
@@ -109,7 +110,13 @@ def is_goodbye(text: Any) -> bool:
     return all(word in _GOODBYE_FILLERS for word in words)
 
 
-def outbound_reminder_context(reminder_message: str, opener_text: str) -> str:
+def _owner_label(owner_name: str | None) -> str:
+    return " ".join(str(owner_name or "").split()) or DEFAULT_OWNER_NAME
+
+
+def outbound_reminder_context(
+    reminder_message: str, opener_text: str, owner_name: str = DEFAULT_OWNER_NAME
+) -> str:
     """The note an outbound reminder call starts its history with.
 
     It states plainly why the call was placed and what JARVIS already said, so questions like
@@ -118,13 +125,16 @@ def outbound_reminder_context(reminder_message: str, opener_text: str) -> str:
     """
     reminder = " ".join(str(reminder_message or "").split())
     opener = " ".join(str(opener_text or "").split())
+    owner = _owner_label(owner_name)
     return (
-        f"You placed this outbound call to remind Ghilmaan about: '{reminder}'. "
+        f"You placed this outbound call to remind {owner} about: '{reminder}'. "
         f"You already opened the call by saying: '{opener}'."
     )
 
 
-def outbound_email_context(email_record: dict, opener_text: str) -> str:
+def outbound_email_context(
+    email_record: dict, opener_text: str, owner_name: str = DEFAULT_OWNER_NAME
+) -> str:
     """The note an outbound email-announcement call starts its history with.
 
     It pins the mailbox, sender, subject, Message-ID and summary so "who sent it?" and "reply to
@@ -143,13 +153,14 @@ def outbound_email_context(email_record: dict, opener_text: str) -> str:
     summary = clean(record.get("summary"), 240).rstrip(" .")
     message_id = clean(record.get("message_id"), 250) or "unknown"
     opener = " ".join(str(opener_text or "").split())
+    owner = _owner_label(owner_name)
     summary_line = f"Summary: {summary}. " if summary else ""
     return (
-        f"You placed this outbound call because an important email just arrived in Ghilmaan's {mailbox} mailbox. "
+        f"You placed this outbound call because an important email just arrived in {owner}'s {mailbox} mailbox. "
         f"It is from {sender}, subject '{subject}', message ID {message_id}. "
         f"{summary_line}"
         f"You already opened the call by saying: '{opener}'. "
-        "If Ghilmaan asks who sent it, tell him the sender and the summary; if he asks you to reply, compose the "
+        f"If {owner} asks who sent it, tell him the sender and the summary; if he asks you to reply, compose the "
         f"email with send_email from the {mailbox} mailbox and pass in_reply_to as the message ID {message_id}."
     )
 
@@ -376,10 +387,11 @@ class CallSession:
         turn, so replies like "who sent it?", "reply to that" or "snooze it 10 minutes" have full
         context from the very first thing the caller says.
         """
+        owner_name = getattr(self._settings, "owner_name", DEFAULT_OWNER_NAME)
         if self.email_context is not None:
-            note = outbound_email_context(self.email_context, greeting)
+            note = outbound_email_context(self.email_context, greeting, owner_name)
         elif self.reminder_message:
-            note = outbound_reminder_context(self.reminder_message, greeting)
+            note = outbound_reminder_context(self.reminder_message, greeting, owner_name)
         else:
             note = outbound_call_context(greeting)
         self.history.append({"role": "system", "content": note})

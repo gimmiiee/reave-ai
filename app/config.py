@@ -25,6 +25,9 @@ DEFAULT_TARGET_SIP_URI = ""
 # Name used when the owner's name is not configured through OWNER_NAME.
 DEFAULT_OWNER_NAME = "Owner"
 
+# Default Fish Audio voice used when FISH_VOICE_ID is not set.
+DEFAULT_FISH_VOICE_ID = "2a035e6978154969b6a90e88f599e982"
+
 # Chat models tried in order when the primary GROQ_CHAT_MODEL is rate-limited (HTTP 429).
 DEFAULT_GROQ_FALLBACK_MODELS = "openai/gpt-oss-120b,qwen/qwen3.8-27b"
 
@@ -127,7 +130,7 @@ class Settings:
 
     # --- Fish Audio (text-to-speech) ---
     fish_api_key: str = field(default="", repr=False)
-    fish_voice_id: str = "88b183bfbdda44a09ad4474712b967f4"
+    fish_voice_id: str = DEFAULT_FISH_VOICE_ID
     fish_model: str = "s3-pro-free"
     fish_format: str = "wav"
 
@@ -144,6 +147,8 @@ class Settings:
     ig_app_secret: str = field(default="", repr=False)
     # Optional: the only Instagram-scoped sender ID allowed to trigger JARVIS (and pc_bridge).
     ig_allowed_sender_id: str = ""
+    # Optional company name used in the Instagram guest persona and lead alerts.
+    company_name: str = ""
 
     # --- HTTP trigger API ---
     trigger_secret: str = field(default="", repr=False)
@@ -281,7 +286,7 @@ class Settings:
             # Unset or blank falls back to Gemini's public OpenAI-compatible endpoint.
             gemini_base_url=_env(env, "GEMINI_BASE_URL", DEFAULT_GEMINI_BASE_URL) or DEFAULT_GEMINI_BASE_URL,
             fish_api_key=_env(env, "FISH_API_KEY"),
-            fish_voice_id=_env(env, "FISH_VOICE_ID", "88b183bfbdda44a09ad4474712b967f4") or "88b183bfbdda44a09ad4474712b967f4",
+            fish_voice_id=_env(env, "FISH_VOICE_ID", DEFAULT_FISH_VOICE_ID) or DEFAULT_FISH_VOICE_ID,
             fish_model=_env(env, "FISH_MODEL", "s3-pro-free") or "s3-pro-free",
             fish_format=(_env(env, "FISH_FORMAT", "wav") or "wav").lower(),
             pc_bridge_url=_env(env, "PC_BRIDGE_URL").rstrip("/"),
@@ -291,6 +296,7 @@ class Settings:
             ig_verify_token=_env(env, "IG_VERIFY_TOKEN"),
             ig_app_secret=_env(env, "IG_APP_SECRET"),
             ig_allowed_sender_id=_env(env, "IG_ALLOWED_SENDER_ID"),
+            company_name=" ".join(_env(env, "COMPANY_NAME").split()),
             trigger_secret=trigger_secret,
             http_host=_env(env, "HTTP_HOST", "0.0.0.0") or "0.0.0.0",
             http_port=_number(env, "HTTP_PORT", 8080, int, 1, 65535),

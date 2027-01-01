@@ -18,6 +18,10 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@v4
 
+      - name: Compute lowercase image name
+        id: image
+        run: echo "name=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+
       - name: Log in to GitHub Container Registry
         uses: docker/login-action@v3
         with:
@@ -29,7 +33,7 @@ jobs:
         id: meta
         uses: docker/metadata-action@v5
         with:
-          images: ghcr.io/gimmiiee/reave-ai
+          images: ${{ steps.image.outputs.name }}
           tags: |
             type=raw,value=latest
 
