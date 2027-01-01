@@ -2433,3 +2433,78 @@ async def test_memory_context_is_skipped_when_not_relevant():
     assert "THINGS YOU REMEMBER" not in seen[3]["messages"][0]["content"]
 
 
+def test_tool_router_keeps_email_attached_for_bare_send_confirmations():
+    import app.brain as brain_module
+
+    pending = [
+        {"role": "user", "content": "reply to Ali"},
+        {"role": "assistant", "content": "Shall I send the email to Ali? Please confirm the recipient and subject."},
+    ]
+    for text in ("yes", "go ahead", "sure", "do it", "yes please", "ok", "oki", "yes go ahead"):
+        assert brain_module.select_tool_groups(text, pending) == ["email"]
+        assert [
+            schema["function"]["name"] for schema in brain_module.select_tool_schemas(text, pending)
+        ] == ["check_emails", "send_email"]
+    # "should I" / "read back" / "confirm" phrasings also count as a pending email confirmation.
+    for assistant in (
+        "Let me read back the email: to Ali, subject Dinner tonight. Send it?",
+        "Should I send this email?",
+        "Confirm send for the email to ali@example.com?",
+    ):
+        history = [{"role": "assistant", "content": assistant}]
+        assert brain_module.select_tool_groups("yes", history) == ["email"]
+    # Neutral or negative acks still route nothing, and without a pending email "ok"/"yes" get no tools.
+    for text in ("no", "thanks", "cool", "got it", "done"):
+        assert brain_module.select_tool_groups(text, pending) == []
+    assert brain_module.select_tool_groups("ok", []) == []
+    assert brain_module.select_tool_groups("yes", []) == []
+    # A message that mentions an email without a send/confirm cue is not a pending confirmation.
+    assert brain_module.select_tool_groups(
+        "yes", [{"role": "assistant", "content": "Ali's email arrived this morning."}]
+    ) == []
+    # Reminder ack exclusions are unchanged: bare "ok"/"oki" after a reminder prompt sends no tools.
+    reminder = [{"role": "assistant", "content": "Shall I set a reminder for 9 PM?"}]
+    assert brain_module.select_tool_groups("ok", reminder) == []
+    assert brain_module.select_tool_groups("oki", reminder) == []
+    # A pending email confirmation does not drag in reminder tools or any other group.
+    assert brain_module.select_tool_groups("yes", pending) == ["email"]
+
+
+async def test_reply_runs_send_email_when_a_bare_yes_confirms_a_pending_send(monkeypatch):
+    from app import tools
+
+    sent: list = []
+
+    def fake_send(mailbox_name, to_address, subject, body, in_reply_to=None):
+        sent.append((mailbox_name, to_address, subject, body, in_reply_to))
+        return "Sent the reply to ali@example.com from the Work mailbox: Re: Dinner tonight?."
+
+    monkeypatch.setattr(tools, "send_email", fake_send)
+    requests: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        requests.append(payload)
+        if len(requests) == 1:
+            return chat_response(tool_calls=[tool_call("send_email", {
+                "mailbox_name": "Work", "to_address": "ali@example.com", "subject": "Re: Dinner tonight?",
+                "body": "Yes, eight works.", "in_reply_to": "<abc123@example.com>",
+            })])
+        return chat_response("Sent, sir.")
+
+    brain = make_brain(handler)
+    history = [
+        {"role": "user", "content": "reply to Ali and tell him eight works"},
+        {"role": "assistant", "content": "Shall I send the email to Ali now? Please confirm."},
+    ]
+    assert await brain.reply(history, "yes") == "Sent, sir."
+    # Bare "yes" carries the email group over: only the email tools are offered, with tool_choice.
+    assert [tool["function"]["name"] for tool in requests[0]["tools"] if "function" in tool] == [
+        "check_emails", "send_email",
+    ]
+    assert requests[0]["tool_choice"] == "auto"
+    assert sent == [("Work", "ali@example.com", "Re: Dinner tonight?", "Yes, eight works.", "<abc123@example.com>")]
+    assert [message["role"] for message in requests[1]["messages"][-2:]] == ["assistant", "tool"]
+
+
+

@@ -473,6 +473,28 @@ _REMINDER_MENTION_RE = _keyword_re(
     ("remind", "reminds", "reminded", "reminding", "reminder", "reminders", "snooze", "snoozed", "nudge")
 )
 
+# Email send confirmation: when JARVIS's previous message asked the caller to confirm sending an
+# email (a send/confirm/"shall I"/"read back" cue alongside email/recipient/subject), a bare
+# confirmation on the next turn ("yes", "go ahead", "sure", "do it") keeps the email group
+# attached so send_email can be called on that confirming turn.
+_EMAIL_CONFIRM_CUE_RE = _keyword_re(
+    ("send", "sends", "sending", "confirm", "confirms", "confirmation", "shall i", "should i",
+     "read back", "readback")
+)
+_EMAIL_TOPIC_RE = _keyword_re(
+    ("email", "emails", "e-mail", "e-mails", "mail", "mails", "mailbox", "recipient",
+     "recipients", "subject")
+)
+EMAIL_CONFIRM_MAX_WORDS = 8
+EMAIL_CONFIRM_WORDS = frozenset({
+    "yes", "yeah", "yep", "yup", "sure", "alright", "right", "ok", "okay", "okey",
+    "okie", "oki", "go", "ahead", "do", "it", "send", "confirm", "confirmed",
+    "affirmative", "absolutely", "course", "of", "please", "for", "then", "now",
+    "that", "one",
+})
+_EMAIL_CONFIRM_FILLERS = frozenset({"it", "of", "for", "then", "now", "that", "one"})
+_NEGATIVE_WORDS = frozenset({"no", "nope", "nah", "not", "don't", "dont", "never", "cancel", "stop"})
+
 # Short acknowledgements: a message of at most ACK_MAX_WORDS words where every word is in this
 # set is treated as an ack, so "ok"/"oki"/"thanks" can never pull in any tool schema (and can
 # never trigger set_reminder, even when JARVIS just asked about setting a reminder).
@@ -519,6 +541,35 @@ def _reminder_in_progress(history: list[dict] | None, notes: list[str] | None = 
     return False
 
 
+def _email_confirmation_pending(history: list[dict] | None) -> bool:
+    """True when JARVIS's previous assistant message asked the caller to confirm sending an email."""
+    for item in reversed(history or []):
+        if not isinstance(item, dict) or item.get("role") != "assistant":
+            continue
+        content = item.get("content")
+        if (
+            isinstance(content, str)
+            and _EMAIL_CONFIRM_CUE_RE.search(content)
+            and _EMAIL_TOPIC_RE.search(content)
+        ):
+            return True
+        break  # only the most recent assistant message counts
+    return False
+
+
+def _is_email_confirmation(text: str) -> bool:
+    """True for a short confirmation such as "yes", "go ahead", "sure", "do it" or "ok"."""
+    words = _words(text)
+    if not words or len(words) > EMAIL_CONFIRM_MAX_WORDS:
+        return False
+    if any(word in _NEGATIVE_WORDS for word in words):
+        return False
+    if not all(word in EMAIL_CONFIRM_WORDS for word in words):
+        return False
+    # A bare filler ("it", "of") is not a confirmation on its own.
+    return any(word not in _EMAIL_CONFIRM_FILLERS for word in words)
+
+
 def select_tool_groups(
     user_text: str,
     history: list[dict] | None = None,
@@ -527,17 +578,26 @@ def select_tool_groups(
     """Pick the tool groups relevant to the latest user message.
 
     Short acknowledgements get no groups at all, even when a reminder is in progress, so an
-    "ok" or "oki" after "Shall I set the reminder?" never calls set_reminder. Otherwise every
-    group whose keyword appears in the message is returned. When JARVIS's previous message (or
-    a call note) mentioned a reminder, "reminders" stays attached so follow-ups like "yes, at
-    nine" or "ten minutes" still have the reminder tools available.
+    "ok" or "oki" after "Shall I set the reminder?" never calls set_reminder. The one exception
+    is an email send waiting for confirmation: when JARVIS's previous message asked to confirm
+    sending an email (send/confirm/"shall I"/"read back" alongside email/recipient/subject), a
+    bare "yes", "go ahead", "sure", "do it" (or "ok"/"oki") keeps only the email group attached
+    so send_email can run on that turn. Otherwise every group whose keyword appears in the
+    message is returned. When JARVIS's previous message (or a call note) mentioned a reminder,
+    "reminders" stays attached so follow-ups like "yes, at nine" or "ten minutes" still have
+    the reminder tools available.
     """
     text = str(user_text or "")
-    if not text.strip() or _is_short_ack(text):
+    if not text.strip():
         return []
+    email_confirm = _is_email_confirmation(text) and _email_confirmation_pending(history)
+    if _is_short_ack(text):
+        return ["email"] if email_confirm else []
     groups = [group for group, pattern in TOOL_GROUP_PATTERNS.items() if pattern.search(text)]
     if "reminders" not in groups and _reminder_in_progress(history, notes):
         groups.append("reminders")
+    if "email" not in groups and email_confirm:
+        groups.append("email")
     return groups
 
 
