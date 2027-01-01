@@ -12,6 +12,7 @@ from fastapi.responses import JSONResponse, PlainTextResponse
 from pydantic import BaseModel, Field
 
 from . import __version__
+from .devices import DeviceHub
 from .instagram import InstagramWebhook, parse_direct_messages, verify_signature
 
 logger = logging.getLogger("jarvis.server")
@@ -27,13 +28,17 @@ def _error(status: int, code: str, message: str) -> JSONResponse:
     return JSONResponse(status_code=status, content={"ok": False, "error": code, "message": message})
 
 
-def create_app(*, settings: Any, client: Any, brain: Any = None, http_client: Any = None) -> FastAPI:
+def create_app(
+    *, settings: Any, client: Any, brain: Any = None, http_client: Any = None, device_hub: Any = None
+) -> FastAPI:
     """Build the FastAPI app.
 
     `client` is a SipClient-like object (None is tolerated for /health). `brain` and `http_client`
     are used by the optional Instagram DM webhook: the brain is the same JarvisBrain as SIP calls
     (so pc_bridge tools and the Groq fallback chain are shared) and the HTTP client is the shared
     httpx.AsyncClient used to call the Graph API. Both may be None; Instagram is inert then.
+    `device_hub` is the shared DeviceHub for the outbound-polling phone bridge; when omitted a
+    fresh hub is built from DEVICE_TOKEN (disabled when the token is blank).
     """
     app = FastAPI(
         title="JARVIS SIP Voice Agent",
@@ -47,6 +52,7 @@ def create_app(*, settings: Any, client: Any, brain: Any = None, http_client: An
     app.state.brain = brain
     app.state.http_client = http_client
     app.state.instagram = InstagramWebhook(settings=settings, brain=brain, http_client=http_client)
+    app.state.device_hub = device_hub if device_hub is not None else DeviceHub(token=getattr(settings, "device_token", ""))
 
     @app.get("/health")
     async def health() -> JSONResponse:
@@ -151,5 +157,46 @@ def create_app(*, settings: Any, client: Any, brain: Any = None, http_client: An
         background_tasks.add_task(ig.process, payload)
         logger.info("Instagram DM webhook accepted: %d message(s) queued", len(messages))
         return JSONResponse(status_code=200, content={"ok": True, "status": "accepted", "messages": len(messages)})
+
+    # ------------------------------------------------------------------ phone device bridge (Termux)
+    def _device_authorized(request: Request, header_token: str) -> bool:
+        hub: DeviceHub = app.state.device_hub
+        expected = str(getattr(hub, "token", "") or "")
+        supplied = (header_token or "").strip()
+        if not supplied:
+            auth = request.headers.get("Authorization", "")
+            if auth.lower().startswith("bearer "):
+                supplied = auth[7:].strip()
+        return bool(expected) and bool(supplied) and hmac.compare_digest(supplied.encode("utf-8"), expected.encode("utf-8"))
+
+    @app.get("/device/poll")
+    async def device_poll(
+        request: Request, device: str = "phone", wait: float = 25.0, x_device_token: str = Header(default="")
+    ) -> JSONResponse:
+        hub: DeviceHub = app.state.device_hub
+        if not hub.enabled:
+            return _error(403, "device_disabled", "The phone device bridge is not configured.")
+        if not _device_authorized(request, x_device_token):
+            logger.warning("Rejected /device/poll request with a missing or wrong device token")
+            return _error(401, "unauthorized", "Missing or invalid device token.")
+        command = await hub.poll(device, wait)
+        return JSONResponse(status_code=200, content={"ok": True, "command": command})
+
+    @app.post("/device/result")
+    async def device_result(request: Request, x_device_token: str = Header(default="")) -> JSONResponse:
+        hub: DeviceHub = app.state.device_hub
+        if not hub.enabled:
+            return _error(403, "device_disabled", "The phone device bridge is not configured.")
+        if not _device_authorized(request, x_device_token):
+            logger.warning("Rejected /device/result request with a missing or wrong device token")
+            return _error(401, "unauthorized", "Missing or invalid device token.")
+        try:
+            payload = json.loads((await request.body()).decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            return _error(400, "invalid_payload", "The request body must be JSON.")
+        if not isinstance(payload, dict):
+            return _error(400, "invalid_payload", "The request body must be a JSON object.")
+        accepted = hub.report(str(payload.get("id") or ""), bool(payload.get("ok")), str(payload.get("detail") or ""))
+        return JSONResponse(status_code=200, content={"ok": True, "accepted": accepted})
 
     return app

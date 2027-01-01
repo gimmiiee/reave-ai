@@ -8,11 +8,11 @@ import logging
 import re
 from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable
-from urllib.parse import urlsplit
+from urllib.parse import quote_plus, urlsplit
 
 import httpx
 
-from . import tools
+from . import music, tools
 from .audio import pcm_to_wav
 from .email_watcher import email_fallback_opener, format_mailboxes_for_prompt
 
@@ -29,6 +29,9 @@ GEOCODE_URL = "https://geocoding-api.open-meteo.com/v1/search"
 
 ISLAMABAD_LAT = 33.6844
 ISLAMABAD_LON = 73.0479
+
+# How long a music command waits for the phone to confirm it ran (the phone polls every few seconds).
+PHONE_MUSIC_TIMEOUT_S = 10.0
 
 DEFAULT_OWNER_NAME = "Owner"
 
@@ -182,6 +185,11 @@ TOOLS - USE THEM WHENEVER THEY APPLY
    - CONFIRM FIRST - NEVER call send_email on the first turn the caller asks to send an email. On that turn, without calling any tool, read back to the caller the sender mailbox, the recipient's email address, the subject and the body or a one-sentence summary of the message, ask the caller to confirm, and end your turn.
    - Call send_email only after the caller gives an explicit "yes" or clear confirmation on the next turn. If they correct any detail, read the corrected details back and ask for confirmation again; a correction is never permission to send. If the caller does not clearly confirm, do not send.
    - When replying to an email JARVIS announced, send from the same mailbox and pass that email's Message-ID as in_reply_to; both are given in the call context. The configured mailboxes and their addresses are listed under CONFIGURED MAILBOXES at the end of these instructions; use those names and addresses instead of asking the caller for them. After the tool confirms, say briefly that it was sent, for example "Sent, sir." If it fails, say plainly that it could not be sent.
+14. music
+   - Use this whenever the caller asks to play music or control playback, for example "play Shape of You on Metrolist", "play some lofi on my phone", "play this on YouTube on my laptop", "pause the music", "next song", "turn it up" or "play music on Spotify". Never claim something is playing without calling the tool.
+   - Actions: "play" (pass the song, artist or playlist in "query"), "pause", "resume", "next", "previous", "volume_up", "volume_down". Leave "query" empty for everything except "play".
+   - Services: "metrolist" (the default on the phone), "ytmusic", "youtube", "spotify". Use "spotify" only when the caller names Spotify; on free Spotify accounts it opens the search page rather than playing automatically. Devices: "phone" (the default) or "laptop". When the caller does not name a device, use the phone; use "laptop" only when the caller says laptop, PC or computer, or when the phone is not linked.
+   - If the phone is not connected or the tool reports a failure, say plainly what the tool reports (for example that the phone bridge is not connected, or that the track could not be found); never pretend the music started.
 - Tool results are raw data for you and are never lines to read aloud: never speak URLs, JSON, result keys, code or markdown. Turn what you learn into plain, natural spoken sentences.
 
 GENERAL BEHAVIOUR
@@ -247,9 +255,42 @@ TOOL_SCHEMAS = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "music",
+            "description": "Play and control music on the caller's phone (Termux device bridge; Metrolist by default) or Windows laptop (PC bridge; YouTube by default). Actions: play (requires query; resolves the song and starts it on the chosen service), pause, resume, next, previous, volume_up, volume_down. Services: metrolist, ytmusic, youtube, spotify (free Spotify only opens its search page). Devices: phone (default) or laptop. Use this whenever the caller asks to play music or control playback; never claim music is playing without calling it.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": list(music.MUSIC_ACTIONS),
+                        "description": "The music action to perform.",
+                    },
+                    "query": {
+                        "type": "string",
+                        "description": "Song, artist or playlist name for action play. Empty for other actions.",
+                    },
+                    "service": {
+                        "type": "string",
+                        "enum": list(music.MUSIC_SERVICES),
+                        "description": "Music service to use. Defaults to metrolist on the phone and youtube on the laptop.",
+                    },
+                    "device": {
+                        "type": "string",
+                        "enum": list(music.MUSIC_DEVICES),
+                        "description": "Where to play music: phone (default) or laptop.",
+                    },
+                },
+                "required": ["action"],
+                "additionalProperties": False,
+            },
+        },
+    },
 ]
 
-# Everything Groq may call on a turn: weather + laptop bridge + the local phone tools.
+# Everything Groq may call on a turn: weather + laptop bridge + music + the local phone tools.
 ALL_TOOL_SCHEMAS = [*TOOL_SCHEMAS, *tools.TOOL_SCHEMAS]
 
 FALLBACK_REPLY = "My apologies, sir, I did not quite catch that."
@@ -564,6 +605,7 @@ class JarvisBrain:
         pc_bridge_url: str = "",
         pc_bridge_token: str = "",
         pc_bridge_key: str = "",
+        device_hub: Any = None,
         client: httpx.AsyncClient | None = None,
         groq_base_url: str = GROQ_BASE_URL,
         gemini_api_key: str = "",
@@ -587,6 +629,8 @@ class JarvisBrain:
         self._pc_bridge_url = pc_bridge_url
         # pc_bridge_key is accepted as an older keyword alias for pc_bridge_token.
         self._pc_bridge_token = pc_bridge_token or pc_bridge_key
+        # Optional DeviceHub for outbound-polling phones (app/devices.py); None disables phone music.
+        self._device_hub = device_hub
         self._groq_base_url = groq_base_url.rstrip("/")
         # Optional second provider: when every Groq chat model is rate-limited (HTTP 429) and a
         # Gemini key is configured, chat completions switch to Gemini's OpenAI-compatible endpoint
@@ -1058,6 +1102,8 @@ class JarvisBrain:
                 return await self.tool_get_weather(arguments)
             if name == "pc_command":
                 return await self.tool_pc_command(arguments)
+            if name == "music":
+                return await self.tool_music(arguments)
         except Exception:  # pragma: no cover - defensive; tools should return errors, not raise
             logger.exception("tool %s crashed", name)
             return {"ok": False, "error": "The tool crashed unexpectedly."}
@@ -1235,3 +1281,102 @@ class JarvisBrain:
             # close_tab returns the exact title of the tab that was closed; keep it handy.
             accepted["closed_tab"] = " ".join(result["tab"].split())
         return accepted
+
+    async def tool_music(self, args: dict) -> dict:
+        """Play or control music on the phone (device bridge) or laptop (PC bridge)."""
+        command, problem = music.normalize_music_args(args)
+        if problem:
+            return {"ok": False, "error": problem}
+        action = command["action"]
+        device = command["device"]
+        service = command["service"]
+        query = command["query"]
+        label = music.SERVICE_LABELS.get(service, service)
+
+        if device == "phone":
+            hub = self._device_hub
+            if hub is None or not getattr(hub, "enabled", False):
+                return {
+                    "ok": False,
+                    "configuration_required": True,
+                    "error": "The phone music bridge isn't linked yet, sir. Add DEVICE_TOKEN in the settings and run the Termux script on the phone, and I shall play music there.",
+                }
+            track = None
+            if action == "play" and service != "spotify":
+                track = await asyncio.to_thread(music.search_youtube, query)
+                if not track:
+                    return {
+                        "ok": False,
+                        "error": f'I could not find a track for "{query}", sir. Try naming the song or artist a little differently.',
+                    }
+            device_command, description = music.build_phone_commands(device, service, action, query, track)
+            outcome = await hub.submit("phone", device_command, timeout_s=PHONE_MUSIC_TIMEOUT_S)
+            if outcome.get("offline"):
+                return {
+                    "ok": False,
+                    "phone_offline": True,
+                    "error": "Your phone isn't connected to the music bridge right now, sir. Open Termux on the phone and make sure the JARVIS script is running.",
+                }
+            if outcome.get("timeout"):
+                return {
+                    "ok": False,
+                    "timeout": True,
+                    "command": device_command,
+                    "error": "I sent that music command to your phone, sir, but it has not confirmed yet.",
+                }
+            if not outcome.get("ok"):
+                detail = str(outcome.get("detail") or "").strip()
+                return {
+                    "ok": False,
+                    "command": device_command,
+                    "error": "The phone could not carry out that music command" + (f": {detail}" if detail else "."),
+                }
+            result = {
+                "ok": True,
+                "device": "phone",
+                "action": action,
+                "service": service,
+                "command": device_command,
+                "message": description + ".",
+            }
+            if track:
+                result["title"] = track.get("title", "")
+            return result
+
+        # ---------------------------------------------------------------- laptop (existing PC bridge)
+        if action == "play":
+            if service == "spotify":
+                pc_args = {"action": "open_url", "target": f"https://open.spotify.com/search/{quote_plus(query)}"}
+                description = f"Opening Spotify search for {query} on the laptop"
+            else:
+                track = await asyncio.to_thread(music.search_youtube, query)
+                if not track:
+                    return {
+                        "ok": False,
+                        "error": f'I could not find a track for "{query}", sir. Try naming the song or artist a little differently.',
+                    }
+                target_url = track["ytmusic_url"] if service == "ytmusic" else track["youtube_url"]
+                pc_args = {"action": "open_url", "target": target_url}
+                description = f'Playing "{track.get("title") or query}" on {label} on the laptop'
+            result = await self.tool_pc_command(pc_args)
+        else:
+            result = await self.tool_pc_command({"action": "media", "target": music.LAPTOP_MEDIA_ACTIONS[action]})
+            description = f"Music {action} sent to the laptop"
+        if not isinstance(result, dict) or not result.get("ok"):
+            error = result.get("error") if isinstance(result, dict) else None
+            return {
+                "ok": False,
+                "device": "laptop",
+                "configuration_required": bool(isinstance(result, dict) and result.get("configuration_required")),
+                "error": error or "The laptop could not carry out that music command, sir.",
+            }
+        output = {
+            "ok": True,
+            "device": "laptop",
+            "action": action,
+            "service": service,
+            "message": description + ".",
+        }
+        if action == "play" and isinstance(result.get("summary"), str):
+            output["summary"] = result["summary"]
+        return output

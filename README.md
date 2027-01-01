@@ -6,7 +6,7 @@
 
 - **Real SIP calls:** answers inbound calls and places outbound calls through a free `sip.linphone.org` account over TLS. Trigger calls from anything that can send an HTTP request (`POST /call`).
 - **Natural conversation:** Groq Whisper for speech recognition, Groq chat models, and Fish Audio for speech, with optional Google Gemini chat fallback when every Groq chat model is rate-limited.
-- **Useful tools:** weather, date/time, live web search, long-term memory, Google Calendar, reminders, IMAP email checking and confirmed SMTP sending, plus an optional Windows PC bridge.
+- **Useful tools:** weather, date/time, live web search, long-term memory, Google Calendar, reminders, IMAP email checking and confirmed SMTP sending, optional music control on an Android phone (Metrolist / YouTube Music / YouTube / Spotify) and an optional Windows PC bridge.
 - **Proactive reminders and email alerts:** calls you when a reminder is due and when important unread mail arrives. Reminders can be delivered as a SIP call or an Instagram DM.
 - **Optional Instagram DMs:** the same brain answers direct messages, with an owner mode locked to your sender ID and an optional guest mode.
 - **Private by default:** secrets live only in environment variables, the PC bridge requires a Bearer token, tools use strict allowlists instead of shell access, and memories, reminders, and seen email IDs stay in a local SQLite database inside a Docker volume.
@@ -219,6 +219,10 @@ Guest mode is optional: setting `IG_GUEST_API_KEY` lets JARVIS answer DMs from s
 **PC bridge (Windows laptop)**
 
 The standalone bridge in [`pc_bridge/`](pc_bridge/README.md) listens on `127.0.0.1:8765`, requires `Authorization: Bearer <PC_BRIDGE_TOKEN>` on every request (including `GET /health`), and accepts only allowlisted actions. Set `PC_BRIDGE_URL` (for example `http://127.0.0.1:8765/action`) and `PC_BRIDGE_TOKEN` to enable `pc_command`. For a remote SIP server, expose the bridge through an HTTPS tunnel and use that URL. `PC_BRIDGE_KEY` is accepted as a legacy alias when `PC_BRIDGE_TOKEN` is blank.
+
+**Phone music bridge (Android, optional)**
+
+Ask JARVIS to "play <song> on my phone" and it plays through Metrolist, YouTube Music, YouTube or Spotify (free Spotify opens its search page). The phone keeps an outbound long-poll connection to JARVIS, so no ports or VPN are needed and the phone stays unrooted. Set `DEVICE_TOKEN` in `.env`, restart JARVIS, then follow [`termux/README.md`](termux/README.md) to run `termux/jarvis-device.sh` in Termux. Play and volume work with plain Termux; pause, resume and skip are an optional Shizuku helper. Laptop music (`device: "laptop"`) reuses the PC bridge and needs no phone setup. Everyone cloning the repo can use this optional feature; skip it and nothing else changes.
 
 **Server and tuning**
 

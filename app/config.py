@@ -138,6 +138,10 @@ class Settings:
     pc_bridge_url: str = ""
     pc_bridge_token: str = field(default="", repr=False)
 
+    # --- Optional: Phone device bridge (outbound-polling Termux script) ---
+    # Shared secret the phone sends when polling /device/poll and posting /device/result.
+    device_token: str = field(default="", repr=False)
+
     # --- Optional: Instagram DM webhook (Meta Messenger Platform / Graph API) ---
     # Permanent system-user token used to send DM replies. Never logged or returned by the API.
     ig_access_token: str = field(default="", repr=False)
@@ -185,6 +189,11 @@ class Settings:
         return self.pc_bridge_token
 
     @property
+    def device_enabled(self) -> bool:
+        """Phone device bridge is active only when DEVICE_TOKEN is set."""
+        return bool(self.device_token)
+
+    @property
     def ig_enabled(self) -> bool:
         """Instagram DM webhook is active only when both the send token and verify token are set."""
         return bool(self.ig_access_token and self.ig_verify_token)
@@ -208,6 +217,7 @@ class Settings:
     def describe(self) -> str:
         """A secret-free summary suitable for logs."""
         bridge = "configured" if (self.pc_bridge_url and self.pc_bridge_token) else "not configured"
+        device = "configured" if self.device_enabled else "not configured"
         instagram = "configured" if self.ig_enabled else "not configured"
         gemini = "configured" if self.gemini_api_key else "not configured"
         return (
@@ -219,7 +229,7 @@ class Settings:
             f"http={self.http_host}:{self.http_port} vad_silence_ms={self.vad_silence_ms} "
             f"ack={'on' if self.ack_enabled else 'off'} barge_in={'on' if self.barge_in else 'off'} "
             f"local_timezone={self.local_timezone} email_state={self.email_state_path} "
-            f"instagram={instagram} gemini={gemini}"
+            f"device_bridge={device} instagram={instagram} gemini={gemini}"
         )
 
     # ------------------------------------------------------------------ loading
@@ -292,6 +302,7 @@ class Settings:
             pc_bridge_url=_env(env, "PC_BRIDGE_URL").rstrip("/"),
             # PC_BRIDGE_TOKEN is preferred; PC_BRIDGE_KEY is accepted as an older alias.
             pc_bridge_token=_env(env, "PC_BRIDGE_TOKEN") or _env(env, "PC_BRIDGE_KEY"),
+            device_token=_env(env, "DEVICE_TOKEN"),
             ig_access_token=_env(env, "IG_ACCESS_TOKEN"),
             ig_verify_token=_env(env, "IG_VERIFY_TOKEN"),
             ig_app_secret=_env(env, "IG_APP_SECRET"),

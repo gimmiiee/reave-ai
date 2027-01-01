@@ -233,10 +233,10 @@ async def test_reply_plain_and_payload_shape():
     assert payload["model"] == "openai/gpt-oss-20b"
     assert payload["temperature"] == 0.55
     assert payload["tool_choice"] == "auto"
-    # The 13 function tools stay first; Groq's server-side browser_search is appended after them
+    # The 14 function tools stay first; Groq's server-side browser_search is appended after them
     # so the gpt-oss chat model can look up live information, with citation clutter disabled.
     assert [tool["function"]["name"] for tool in payload["tools"] if "function" in tool] == [
-        "get_weather", "pc_command", "get_current_time", "web_search", "remember_fact", "forget_fact",
+        "get_weather", "pc_command", "music", "get_current_time", "web_search", "remember_fact", "forget_fact",
         "list_calendar_events", "create_calendar_event", "set_reminder", "list_reminders", "cancel_reminder",
         "check_emails", "send_email",
     ]
@@ -1160,7 +1160,7 @@ async def test_reply_drops_browser_search_when_falling_back_to_qwen(monkeypatch)
     reply = await brain.reply([], "what is the latest news?")
     assert reply == "The latest headline is out, sir."
     primary, fallback = seen
-    # The primary gpt-oss call offers browser_search after the 13 function tools.
+    # The primary gpt-oss call offers browser_search after the 14 function tools.
     assert primary["model"] == "openai/gpt-oss-20b"
     assert primary["tools"][-1] == {"type": "browser_search"}
     assert any("function" in tool for tool in primary["tools"])
@@ -1171,7 +1171,7 @@ async def test_reply_drops_browser_search_when_falling_back_to_qwen(monkeypatch)
     assert [tool["function"]["name"] for tool in fallback["tools"]] == [
         tool["function"]["name"] for tool in primary["tools"] if "function" in tool
     ]
-    assert len(fallback["tools"]) == 13
+    assert len(fallback["tools"]) == 14
     assert "citation_options" not in fallback
     assert fallback["tool_choice"] == "auto"
 
@@ -1672,10 +1672,10 @@ def test_clean_reply_removes_urls_markdown_and_raw_json():
     assert clean_reply("2026. A fine year, sir.") == "2026. A fine year, sir."
 
 
-def test_system_prompt_describes_all_thirteen_tools():
+def test_system_prompt_describes_all_fourteen_tools():
     prompt = " ".join(SYSTEM_PROMPT.split())
     for name in (
-        "get_weather", "pc_command", "get_current_time", "web_search", "remember_fact", "forget_fact",
+        "get_weather", "pc_command", "music", "get_current_time", "web_search", "remember_fact", "forget_fact",
         "list_calendar_events", "create_calendar_event",
         "set_reminder", "list_reminders", "cancel_reminder",
         "check_emails", "send_email",

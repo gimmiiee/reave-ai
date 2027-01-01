@@ -15,6 +15,7 @@ from . import __version__, memory
 from .agent import CallSession
 from .brain import JarvisBrain
 from .config import ConfigError, Settings, load_settings
+from .devices import DeviceHub
 from .email_watcher import EmailWatcher, parse_email_accounts
 from .reminders import ReminderScheduler
 from .server import create_app
@@ -54,6 +55,8 @@ async def run(settings: Settings) -> None:
             logger.info("Replaced %d legacy memory fact(s) mentioning 'Rilman' with the canonical name fact", replaced)
 
     http = httpx.AsyncClient(timeout=httpx.Timeout(60.0, connect=10.0))
+    # Outbound-polling phone bridge: the phone (termux/jarvis-device.sh) polls /device/poll.
+    device_hub = DeviceHub(token=settings.device_token)
     brain = JarvisBrain(
         groq_api_key=settings.groq_api_key,
         chat_model=settings.groq_chat_model,
@@ -65,6 +68,7 @@ async def run(settings: Settings) -> None:
         gemini_base_url=settings.gemini_base_url,
         pc_bridge_url=settings.pc_bridge_url,
         pc_bridge_token=settings.pc_bridge_token,
+        device_hub=device_hub,
         client=http,
     )
     tts = FishTTS(
@@ -115,7 +119,7 @@ async def run(settings: Settings) -> None:
         logger.debug("SIP event %s %s", kind, payload)
 
     sip = SipClient(settings, session_factory=session_factory, loop=loop, on_event=on_event)
-    app = create_app(settings=settings, client=sip, brain=brain, http_client=http)
+    app = create_app(settings=settings, client=sip, brain=brain, http_client=http, device_hub=device_hub)
     config = uvicorn.Config(
         app,
         host=settings.http_host,
@@ -158,6 +162,10 @@ async def run(settings: Settings) -> None:
         )
     else:
         logger.info("Instagram DM webhook is off: set IG_ACCESS_TOKEN and IG_VERIFY_TOKEN to enable it")
+    if settings.device_enabled:
+        logger.info("Phone device bridge enabled at /device/poll (Termux music control)")
+    else:
+        logger.info("Phone device bridge is off: set DEVICE_TOKEN to enable the Termux music script")
     try:
         await server.serve()
     finally:
