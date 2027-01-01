@@ -13,41 +13,116 @@
 
 ## Quick Start (Official Image — No Clone Needed)
 
-**You need:** Docker, two free SIP accounts on `sip.linphone.org` (one for JARVIS, one for you), a [Groq API key](https://console.groq.com/keys), and a [Fish Audio API key](https://fish.audio/go-api).
+No coding needed. Follow these four steps and you will have JARVIS running in a few minutes. Everything runs inside Docker, a free app that keeps JARVIS in its own neat box on your computer so you never have to install Python or write any code.
 
-### 1. Download `.env` and fill in the required keys
+### What you need first (accounts and free keys)
+
+- [ ] **Two free Linphone SIP accounts** — create them at [sip.linphone.org](https://www.linphone.org) (these are the phone numbers JARVIS uses). One account is for **JARVIS**, the other is **yours**. Also install the free **Linphone app** on your phone or computer so you can call JARVIS.
+- [ ] **A free Groq API key** — create one at [console.groq.com/keys](https://console.groq.com/keys). This is how JARVIS hears your voice and thinks.
+- [ ] **A Fish Audio API key** — create one at [fish.audio/go-api](https://fish.audio/go-api). This gives JARVIS his voice.
+- [ ] **A secret password of your own (`TRIGGER_SECRET`)** — invent any long random password (20+ letters and numbers is plenty). If you prefer, run `openssl rand -hex 32` in a terminal and copy the result.
+
+### Step 1: Install Docker Desktop (one-time setup)
+
+Docker is a free app that runs JARVIS in a neat box on your computer so you don't have to install Python or code.
+
+1. Download **Docker Desktop** from [docker.com/products/docker-desktop](https://www.docker.com/products/docker-desktop/) for **Windows**, **Mac**, or **Linux**.
+2. Install it. On **Windows**, just follow the installer prompts and restart your computer if it asks (Docker sets up WSL 2 automatically — no extra steps).
+3. Open **Docker Desktop** and leave it **open and running in the background** whenever you want to use JARVIS.
+
+Now open a terminal (the black window where you type commands):
+
+- **Windows:** Press the Windows key, type `PowerShell`, press Enter.
+- **Mac:** Press `Cmd + Space`, type `Terminal`, press Enter.
+- **Linux:** Open your Terminal app.
+
+Check that Docker is ready by typing this and pressing Enter:
+
+```bash
+docker version
+```
+
+If you see a version number, you're all set. If you see an error, make sure Docker Desktop is open and has finished loading, then try again.
+
+### Step 2: Create a folder and your `.env` settings file
+
+1. Create a new, empty folder on your **Desktop** and name it `jarvis`.
+2. In the terminal, move into that folder:
+
+```bash
+cd Desktop/jarvis
+```
+
+3. Download the settings template into this folder, using **either** way below:
+
+   - **Browser way (easiest):** open [https://raw.githubusercontent.com/gimmiiee/reave-ai/main/.env.example](https://raw.githubusercontent.com/gimmiiee/reave-ai/main/.env.example), save the page into your `jarvis` folder (right-click → Save As), then rename the file from `.env.example` to `.env`. On Windows, make sure it is not saved as `.env.txt`.
+   - **Terminal way:** paste this and press Enter:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/gimmiiee/reave-ai/main/.env.example -o .env
 ```
 
-Open `.env` and set:
+4. Open the `.env` file in a text editor — **Notepad** on Windows (right-click the file → Open with → Notepad) or **TextEdit** on Mac.
+5. Fill in these six lines using the accounts and keys from your checklist:
 
-| Variable | Value |
-| --- | --- |
-| `SIP_USERNAME` | JARVIS's SIP account username |
-| `SIP_PASSWORD` | JARVIS's SIP account password |
-| `USER_SIP_URI` | Your own SIP URI; `POST /call` rings this address |
-| `GROQ_API_KEY` | Your Groq key (speech recognition and chat) |
-| `FISH_API_KEY` | Your Fish Audio key (text-to-speech) |
-| `TRIGGER_SECRET` | A long random string; generate one with `openssl rand -hex 32` |
+```dotenv
+SIP_USERNAME=your_jarvis_sip_username
+SIP_PASSWORD=your_jarvis_sip_password
+USER_SIP_URI=sip:your_personal_username@sip.linphone.org
+GROQ_API_KEY=your_groq_api_key
+FISH_API_KEY=your_fish_audio_api_key
+TRIGGER_SECRET=replace_with_a_long_random_string
+```
 
-`USER_SIP_URI` accepts shorthand: `yourname` becomes `sip:yourname@sip.linphone.org`. Never commit `.env`.
+What each one means:
 
-### 2. Pull and run
+- `SIP_USERNAME` and `SIP_PASSWORD`: the username and password of the SIP account you created **for JARVIS**.
+- `USER_SIP_URI`: **your own** SIP address (the account for your phone). Shorthand like `yourname` becomes `sip:yourname@sip.linphone.org`. This is who JARVIS calls when triggered.
+- `GROQ_API_KEY`: the Groq key you copied.
+- `FISH_API_KEY`: the Fish Audio key you copied.
+- `TRIGGER_SECRET`: the long random password you invented. Keep it handy — you will use it to make JARVIS call you.
+
+6. Save the file. Never share or commit `.env` — it holds your passwords and keys.
+
+### Step 3: Download and start JARVIS
+
+Make sure your terminal is still inside the `jarvis` folder (if you opened a new terminal, run `cd Desktop/jarvis` first). These commands **must be run from the folder where `.env` is saved**. Paste them one at a time:
 
 ```bash
 docker pull ghcr.io/gimmiiee/reave-ai:latest
+```
+
+```bash
 docker run -d --name jarvis --env-file .env -p 8080:8080 -v jarvis-data:/app/data --restart unless-stopped ghcr.io/gimmiiee/reave-ai:latest
 ```
 
-### 3. Watch the logs
+The first command downloads JARVIS (it may take a minute). The second starts him in the background. If you see an error saying `.env` was not found, you are in the wrong folder — run `cd Desktop/jarvis` and try the second command again.
+
+### Step 4: Confirm it's working, and basic controls
+
+Watch JARVIS start up:
 
 ```bash
 docker logs -f jarvis
 ```
 
-Wait for SIP registration. You can also check `curl -s http://127.0.0.1:8080/health`: it should report `"ok": true` and `"sip_registered": true`. `"status": "waiting_for_registration"` means the process is up but SIP registration has not finished yet; a 401/403 in the logs points to your SIP credentials.
+Wait for SIP registration to finish. Press `Ctrl + C` to stop watching the logs — JARVIS keeps running in the background. To check his health, open [http://127.0.0.1:8080/health](http://127.0.0.1:8080/health) in your browser: it should show `"ok": true` and `"sip_registered": true`. If it shows `"status": "waiting_for_registration"`, JARVIS is still starting or your SIP details need a check — a 401/403 in the logs points to the SIP username or password.
+
+**How to stop, restart, or update later** (run these in the terminal):
+
+```bash
+docker stop jarvis
+```
+
+```bash
+docker start jarvis
+```
+
+```bash
+docker pull ghcr.io/gimmiiee/reave-ai:latest && docker rm -f jarvis
+```
+
+After that update command, start JARVIS again with the `docker run` command from Step 3. Your settings, memories, and reminders are kept in the `jarvis-data` volume, so updating does not erase them.
 
 ## Try It
 
