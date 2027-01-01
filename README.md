@@ -37,6 +37,14 @@ Optional: a Gemini API key for chat fallback, a Google service account for Calen
 
 ### 2. Configure
 
+If you are using the published image directly (see [Run](#3-run)), skip the clone and just download the example env file into an empty folder:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/gimmiiee/reave-ai/main/.env.example -o .env
+```
+
+To build from source instead, clone the repository:
+
 ```bash
 git clone <your-fork-or-repo-url> sip-agent
 cd sip-agent
@@ -64,6 +72,18 @@ Notes:
 - To use a different SIP provider, see `SIP_REGISTRAR_URI`, `SIP_TRANSPORT`, `SIP_PORT`, and `SIP_TLS_CA_FILE` in `.env.example`.
 
 ### 3. Run
+
+#### Option A: official image (no clone or fork needed)
+
+Pull and run the official image directly:
+
+```bash
+docker pull ghcr.io/gimmiiee/reave-ai:latest
+docker run -d --name jarvis --env-file .env -p 8080:8080 -v jarvis-data:/app/data --restart unless-stopped ghcr.io/gimmiiee/reave-ai:latest
+docker logs -f jarvis
+```
+
+#### Option B: build from source with Docker Compose
 
 ```bash
 docker compose up -d --build
@@ -226,7 +246,7 @@ docker run --rm -v "$PWD/tests/harness:/app/tests/harness:ro" jarvis-sip-agent:l
 - **Protect the PC bridge.** It binds to `127.0.0.1` only, requires a non-empty token on every route, compares tokens in constant time, uses allowlists instead of shell commands, and never logs the token. Expose it through an HTTPS tunnel or reverse proxy when JARVIS runs on another host.
 - **Lock down Instagram.** Set `IG_APP_SECRET` and `IG_ALLOWED_SENDER_ID` when using the webhook. Keep `IG_GUEST_API_KEY` unset if you do not want guest DMs answered.
 - **Rotate credentials.** Use long random values for `TRIGGER_SECRET`, `IG_VERIFY_TOKEN`, `IG_APP_SECRET`, and `PC_BRIDGE_TOKEN`; rotate any key you suspect was exposed.
-- **Self-hosting:** any Docker host works. The container runs as a non-root user, keeps state in the `jarvis-data` volume at `/app/data`, and reads configuration only from environment variables or `--env-file .env`. Delete the volume to reset memories, reminders, seen email state, and the phrase cache. The GitHub Actions workflow publishes an image to GitHub Container Registry under your own repository name when enabled; you can also build locally with `docker build`.
+- **Self-hosting:** any Docker host works. The container runs as a non-root user, keeps state in the `jarvis-data` volume at `/app/data`, and reads configuration only from environment variables or `--env-file .env`. Delete the volume to reset memories, reminders, seen email state, and the phrase cache. The GitHub Actions workflow publishes the official image to `ghcr.io/gimmiiee/reave-ai:latest`; you can also build locally with `docker build`.
 
 ## Project Layout
 
