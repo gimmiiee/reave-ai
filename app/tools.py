@@ -402,7 +402,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "set_reminder",
-            "description": "Set a proactive reminder. By default, when it is due, JARVIS calls the caller's phone and reminds them. Pass channel='dm' when the caller asks you to text, DM, or message them back instead (for example 'text me back in 2 mins' or 'DM me at 9'); otherwise use the default channel='call'. The reminder time must be an ISO 8601 timestamp in Pakistan time (Asia/Karachi). If the caller gives a relative time like 'in 5 minutes' or 'tonight at 10', work out the exact date and time from the current Pakistan date and time already given in the system prompt; do not call get_current_time first.",
+            "description": "Set a proactive reminder. Call this only when the caller explicitly asks for a NEW reminder or explicitly asks to snooze or repeat one; never call it again for a short acknowledgement or confirmation (such as 'ok', 'oki', 'got it', 'thanks', 'cool' or 'done') after a reminder was already set or sent. By default, when it is due, JARVIS calls the caller's phone and reminds them. Pass channel='dm' when the caller asks you to text, DM, or message them back instead (for example 'text me back in 2 mins' or 'DM me at 9'); otherwise use the default channel='call'. The reminder time must be an ISO 8601 timestamp in Pakistan time (Asia/Karachi). If the caller gives a relative time like 'in 5 minutes' or 'tonight at 10', work out the exact date and time from the current Pakistan date and time already given in the system prompt; do not call get_current_time first.",
             "parameters": {
                 "type": "object",
                 "properties": {

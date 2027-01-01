@@ -77,6 +77,9 @@ def test_tool_schemas_are_openai_compatible():
     channel_schema = set_reminder_params["properties"]["channel"]
     assert channel_schema["type"] == "string" and channel_schema["enum"] == ["call", "dm"]
     assert "text" in channel_schema["description"].lower() and "dm" in channel_schema["description"].lower()
+    reminder_description = set_reminder_schema["function"]["description"]
+    assert "NEW reminder" in reminder_description
+    assert "never call it again" in reminder_description
     send_schema = next(s for s in tools.TOOL_SCHEMAS if s["function"]["name"] == "send_email")
     assert "confirm" in send_schema["function"]["description"].lower()
     assert send_schema["function"]["parameters"]["properties"]["in_reply_to"]["type"] == "string"
