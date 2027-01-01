@@ -394,6 +394,184 @@ def with_browser_search(payload: dict, model: Any) -> dict:
     }
 
 
+# --------------------------------------------------------------------------- tool router
+# Sending every tool schema on every turn costs about 12k characters of JSON (roughly 2,900
+# tokens) before the system prompt even starts. Instead the latest user message is matched
+# against simple keyword groups and only the relevant group's schemas are offered. Short
+# acknowledgements ("ok", "oki", "thanks") and casual chat with no matching keyword get no
+# function tools at all. (Groq's server-side browser_search for gpt-oss models is separate:
+# with_browser_search() still appends it, whether or not function tools are present.)
+TOOL_GROUPS: dict[str, tuple[str, ...]] = {
+    "weather": ("get_weather",),
+    "pc": ("pc_command",),
+    "music": ("music",),
+    "time": ("get_current_time",),
+    "search": ("web_search",),
+    "memory": ("remember_fact", "forget_fact"),
+    "calendar": ("list_calendar_events", "create_calendar_event"),
+    "reminders": ("set_reminder", "list_reminders", "cancel_reminder"),
+    "email": ("check_emails", "send_email"),
+}
+
+TOOL_GROUP_KEYWORDS: dict[str, tuple[str, ...]] = {
+    "weather": (
+        "weather", "forecast", "temperature", "rain", "raining", "rainy", "snow", "snowing",
+        "sunny", "wind", "windy", "degrees", "humidity", "humid", "celsius", "fahrenheit",
+    ),
+    "pc": (
+        "pc", "laptop", "computer", "desktop", "chrome", "browser", "tab", "tabs", "window",
+        "windows", "open", "close", "launch", "paste", "press", "click", "type", "screenshot",
+        "lock", "sleep", "hibernate", "shutdown", "shut down", "restart", "volume", "mute",
+        "unmute", "youtube", "notepad", "vscode", "vs code", "terminal", "powershell",
+        "explorer", "status", "battery", "cpu", "ram",
+    ),
+    "music": (
+        "music", "song", "songs", "play", "pause", "resume", "skip", "track", "playlist",
+        "spotify", "metrolist", "ytmusic", "louder", "quieter", "next song", "next track",
+        "previous song", "previous track",
+    ),
+    "time": ("time", "clock", "date"),
+    "search": (
+        "search", "google", "lookup", "look up", "latest", "news", "headline", "headlines",
+        "score", "scores", "price", "prices", "stock", "stocks", "who won", "what happened",
+        "exchange rate", "find out",
+    ),
+    "memory": (
+        "remember", "remembers", "remembered", "recall", "forget", "memory", "memories",
+        "my name", "who am i", "favourite", "favorite", "prefer", "prefers", "preference",
+        "know about me", "note that", "keep in mind",
+    ),
+    "calendar": (
+        "calendar", "schedule", "scheduled", "event", "events", "meeting", "meetings",
+        "appointment", "appointments", "agenda",
+    ),
+    "reminders": (
+        "remind", "reminds", "reminded", "reminding", "reminder", "reminders", "snooze",
+        "snoozed", "nudge", "timer", "alarm", "wake me",
+    ),
+    "email": (
+        "email", "emails", "e-mail", "e-mails", "mail", "mails", "mailbox", "mailboxes",
+        "inbox", "gmail", "outlook", "unread", "reply", "replied", "replies", "send",
+        "forward", "draft",
+    ),
+}
+
+
+def _keyword_re(words: tuple[str, ...]) -> re.Pattern[str]:
+    """Compile a whole-word, case-insensitive regex matching any of the given words or phrases."""
+    return re.compile(
+        r"\b(?:" + "|".join(re.escape(word) for word in sorted(words, key=len, reverse=True)) + r")\b",
+        re.I,
+    )
+
+
+TOOL_GROUP_PATTERNS: dict[str, re.Pattern[str]] = {
+    group: _keyword_re(words) for group, words in TOOL_GROUP_KEYWORDS.items()
+}
+_MEMORY_QUERY_RE = TOOL_GROUP_PATTERNS["memory"]
+_REMINDER_MENTION_RE = _keyword_re(
+    ("remind", "reminds", "reminded", "reminding", "reminder", "reminders", "snooze", "snoozed", "nudge")
+)
+
+# Short acknowledgements: a message of at most ACK_MAX_WORDS words where every word is in this
+# set is treated as an ack, so "ok"/"oki"/"thanks" can never pull in any tool schema (and can
+# never trigger set_reminder, even when JARVIS just asked about setting a reminder).
+ACK_MAX_WORDS = 3
+ACK_WORDS = frozenset({
+    "ok", "okay", "okey", "okie", "oki", "k", "kk", "kay", "yes", "yeah", "yep", "yup",
+    "sure", "alright", "right", "cool", "nice", "great", "fine", "good", "perfect",
+    "awesome", "got", "it", "you", "thanks", "thank", "thankyou", "thx", "ty", "done", "no",
+    "nope", "nah", "hmm", "hm", "oh", "ah", "aha", "bye", "goodbye", "goodnight",
+    "night", "cheers",
+})
+
+# Words too common to suggest a stored memory is relevant to the latest message.
+_MEMORY_STOPWORDS = frozenset({
+    "the", "and", "you", "your", "yours", "for", "are", "was", "were", "what", "about",
+    "from", "that", "this", "with", "have", "has", "had", "will", "would", "can", "could",
+    "should", "they", "them", "there", "their", "hello", "hey", "sir", "jarvis", "caller",
+    "call", "calls", "previous", "remember", "thing", "things", "please", "thanks",
+})
+
+
+def _words(text: str) -> list[str]:
+    return re.findall(r"[a-z']+", str(text or "").lower())
+
+
+def _is_short_ack(text: str) -> bool:
+    """True for short acknowledgements such as "ok", "oki", "got it", "thanks" or "cool"."""
+    words = _words(text)
+    return bool(words) and len(words) <= ACK_MAX_WORDS and all(word in ACK_WORDS for word in words)
+
+
+def _reminder_in_progress(history: list[dict] | None, notes: list[str] | None = None) -> bool:
+    """True when JARVIS's previous message or a call note mentioned a reminder."""
+    for item in reversed(history or []):
+        if not isinstance(item, dict) or item.get("role") != "assistant":
+            continue
+        content = item.get("content")
+        if isinstance(content, str) and _REMINDER_MENTION_RE.search(content):
+            return True
+        break  # only the most recent assistant message counts
+    for note in notes or []:
+        if isinstance(note, str) and _REMINDER_MENTION_RE.search(note):
+            return True
+    return False
+
+
+def select_tool_groups(
+    user_text: str,
+    history: list[dict] | None = None,
+    notes: list[str] | None = None,
+) -> list[str]:
+    """Pick the tool groups relevant to the latest user message.
+
+    Short acknowledgements get no groups at all, even when a reminder is in progress, so an
+    "ok" or "oki" after "Shall I set the reminder?" never calls set_reminder. Otherwise every
+    group whose keyword appears in the message is returned. When JARVIS's previous message (or
+    a call note) mentioned a reminder, "reminders" stays attached so follow-ups like "yes, at
+    nine" or "ten minutes" still have the reminder tools available.
+    """
+    text = str(user_text or "")
+    if not text.strip() or _is_short_ack(text):
+        return []
+    groups = [group for group, pattern in TOOL_GROUP_PATTERNS.items() if pattern.search(text)]
+    if "reminders" not in groups and _reminder_in_progress(history, notes):
+        groups.append("reminders")
+    return groups
+
+
+def select_tool_schemas(
+    user_text: str,
+    history: list[dict] | None = None,
+    notes: list[str] | None = None,
+) -> list[dict]:
+    """Return the schemas from ALL_TOOL_SCHEMAS for the routed groups (original order kept)."""
+    groups = select_tool_groups(user_text, history, notes)
+    if not groups:
+        return []
+    wanted = {name for group in groups for name in TOOL_GROUPS.get(group, ())}
+    return [
+        schema for schema in ALL_TOOL_SCHEMAS
+        if isinstance(schema.get("function"), dict) and schema["function"].get("name") in wanted
+    ]
+
+
+def _should_include_memories(user_text: str, memory_context: str) -> bool:
+    """Inject stored memories only when the caller asks about them or shares a meaningful word."""
+    context = str(memory_context or "").strip()
+    if not context:
+        return False
+    text = str(user_text or "")
+    if _MEMORY_QUERY_RE.search(text):
+        return True
+    words = set(_words(text)) - _MEMORY_STOPWORDS
+    if not words:
+        return False
+    memory_words = set(_words(context)) - _MEMORY_STOPWORDS
+    return bool(words & memory_words)
+
+
 def _trim_history(messages: list[dict]) -> list[dict]:
     """Keep only the most recent history turns and cap very long history messages.
 
@@ -725,7 +903,10 @@ class JarvisBrain:
         """Ask Groq for JARVIS's next spoken reply, running up to MAX_TOOL_ROUNDS of tools.
 
         `memory_context` is the system-prompt section produced at call start by
-        `app.memory.format_memories_for_prompt()`; it is empty when nothing is stored.
+        `app.memory.format_memories_for_prompt()`; it is empty when nothing is stored, and is
+        only injected when the latest message makes it relevant (see _should_include_memories).
+        Tool schemas are lazy-loaded per turn by select_tool_schemas(); a short ack or casual
+        chat with no matching keyword sends no function tools at all.
         """
         # System notes carried in the call history (for example the outbound reminder context) are
         # merged into the leading system prompt instead of being sent as mid-conversation system
@@ -742,8 +923,13 @@ class JarvisBrain:
                     extra_instructions.append(note.strip())
                 continue
             conversation.append(message)
+        # Route tool schemas once per turn from the latest user message (plus reminder carry-over
+        # from the previous assistant message or a call note); memories ride along only when
+        # relevant. Both keep the per-call prompt small.
+        tool_schemas = select_tool_schemas(user_text, conversation, extra_instructions)
+        memories = memory_context if _should_include_memories(user_text, memory_context) else ""
         messages: list[dict] = [
-            {"role": "system", "content": self._system_message(memory_context, extra_instructions)},
+            {"role": "system", "content": self._system_message(memories, extra_instructions)},
             *_trim_history(conversation),
             {"role": "user", "content": user_text},
         ]
@@ -762,8 +948,8 @@ class JarvisBrain:
                 "temperature": 0.55,
                 "max_tokens": 450,
             }
-            if allow_tools:
-                payload["tools"] = ALL_TOOL_SCHEMAS
+            if allow_tools and tool_schemas:
+                payload["tools"] = tool_schemas
                 payload["tool_choice"] = "auto"
             try:
                 response = await self._post(f"{self._groq_base_url}/chat/completions", what="the conversation", json_body=payload)

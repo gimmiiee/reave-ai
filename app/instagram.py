@@ -128,8 +128,9 @@ TYPING_PLACEHOLDER_TEXT = "Give me just a second\u2014still thinking."
 # /messages edge as replies, which is the endpoint this account's v27.0 token already uses).
 SENDER_ACTIONS = frozenset({"mark_seen", "typing_on", "typing_off"})
 
-# Per-sender memory sent to the brain: the last 6 exchanges (12 messages: user + assistant).
-MAX_HISTORY_TURNS = 6
+# Per-sender memory sent to the brain: the last 3 exchanges (6 messages: user + assistant).
+# Keeping DM history short saves tokens on every call (voice calls keep MAX_HISTORY_MESSAGES).
+MAX_HISTORY_TURNS = 3
 MAX_TRACKED_SENDERS = 200
 # Instagram rejects text messages longer than 1000 characters.
 MAX_TEXT_CHARS = 1000

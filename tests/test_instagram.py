@@ -476,14 +476,14 @@ def test_post_enforces_ig_allowed_sender_id():
     assert graph.calls[0]["json"]["message"] == {"text": "At your service, sir."}
 
 
-def test_post_keeps_a_short_per_sender_history_of_the_last_six_turns():
+def test_post_keeps_a_short_per_sender_history_of_the_last_six_messages():
     brain, graph = FakeBrain(), FakeGraph()
     # Both senders are owners so the second sender exercises per-sender history isolation.
     client, app = make_client(
         brain=brain, graph=graph, IG_ALLOWED_SENDER_ID=f"{SENDER},{OTHER_SENDER}"
     )
 
-    total = MAX_HISTORY_TURNS + 3  # 9 turns: the oldest 3 must be dropped by the end
+    total = MAX_HISTORY_TURNS + 3  # the oldest 3 turns must be dropped by the end
     for index in range(total):
         response = post_dm(client, dm_payload(dm_event(SENDER, f"message {index}", mid=f"mid.{index}")))
         assert response.status_code == 200 and response.json()["status"] == "accepted"
@@ -501,12 +501,12 @@ def test_post_keeps_a_short_per_sender_history_of_the_last_six_turns():
         ]
         assert history == expected
         assert all(item["role"] in ("user", "assistant") for item in history)
-    # The most recent call carries exactly the last 6 complete turns (12 messages).
-    # Nine turns have been sent; the ninth call still sees the six turns that preceded it.
+    # DMs keep only the last 6 messages (MAX_HISTORY_TURNS exchanges of user + assistant).
+    assert MAX_HISTORY_TURNS == 3
     last_history = brain.calls[-1][0]
-    assert len(last_history) == 2 * MAX_HISTORY_TURNS
-    assert last_history[0] == {"role": "user", "content": "message 2"}
-    assert last_history[-1] == {"role": "assistant", "content": "Reply to message 7, sir."}
+    assert len(last_history) == 6 == 2 * MAX_HISTORY_TURNS
+    assert last_history[0] == {"role": "user", "content": f"message {total - 1 - MAX_HISTORY_TURNS}"}
+    assert last_history[-1] == {"role": "assistant", "content": f"Reply to message {total - 2}, sir."}
     assert len(graph.calls) == total
 
     # A different sender starts with a clean history and does not disturb the first sender's.
@@ -515,9 +515,9 @@ def test_post_keeps_a_short_per_sender_history_of_the_last_six_turns():
     post_dm(client, dm_payload(dm_event(SENDER, "message 9", mid="mid.9")))
     final_history = brain.calls[-1][0]
     assert [item["content"] for item in final_history if item["role"] == "user"] == [
-        "message 3", "message 4", "message 5", "message 6", "message 7", "message 8",
+        f"message {index}" for index in range(total - MAX_HISTORY_TURNS, total)
     ]
-    assert final_history[-1] == {"role": "assistant", "content": "Reply to message 8, sir."}
+    assert final_history[-1] == {"role": "assistant", "content": f"Reply to message {total - 1}, sir."}
     assert len(final_history) == 2 * MAX_HISTORY_TURNS
 
 

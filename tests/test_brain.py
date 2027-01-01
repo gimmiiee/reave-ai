@@ -232,15 +232,12 @@ async def test_reply_plain_and_payload_shape():
     payload = seen["payload"]
     assert payload["model"] == "openai/gpt-oss-20b"
     assert payload["temperature"] == 0.55
-    assert payload["tool_choice"] == "auto"
-    # The 14 function tools stay first; Groq's server-side browser_search is appended after them
-    # so the gpt-oss chat model can look up live information, with citation clutter disabled.
-    assert [tool["function"]["name"] for tool in payload["tools"] if "function" in tool] == [
-        "get_weather", "pc_command", "music", "get_current_time", "web_search", "remember_fact", "forget_fact",
-        "list_calendar_events", "create_calendar_event", "set_reminder", "list_reminders", "cancel_reminder",
-        "check_emails", "send_email",
-    ]
-    assert payload["tools"][-1] == {"type": "browser_search"}
+    # "and now?" is casual chat with no tool keyword: no function tools and no tool_choice are
+    # sent. Groq's server-side browser_search is still appended for gpt-oss so the chat model can
+    # look up live information, with citation clutter disabled.
+    assert "tool_choice" not in payload
+    assert [tool["function"]["name"] for tool in payload["tools"] if "function" in tool] == []
+    assert payload["tools"] == [{"type": "browser_search"}]
     assert sum(1 for tool in payload["tools"] if tool.get("type") == "browser_search") == 1
     assert payload["citation_options"] == "disabled"
     roles = [message["role"] for message in payload["messages"]]
@@ -656,7 +653,7 @@ async def test_groq_rate_limit_falls_back_to_gemini_immediately_without_retrying
     )
     assert brain.gemini_fallback_models == ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]
     with caplog.at_level(logging.WARNING, logger="jarvis.brain"):
-        reply = await brain.reply([], "hello")
+        reply = await brain.reply([], "what's the weather like?")
 
     assert reply == "Gemini here, sir."
     # Every Groq model is tried exactly once; the turn switches straight to Gemini with no sleep.
@@ -672,10 +669,11 @@ async def test_groq_rate_limit_falls_back_to_gemini_immediately_without_retrying
     gemini_payload = json.loads(gemini_request.content)
     assert gemini_payload["model"] == "gemini-3.5-flash-lite"
     # The same conversation payload is sent: client tools stay, browser_search is never added.
+    assert [tool["function"]["name"] for tool in gemini_payload["tools"]] == ["get_weather"]
     assert all(tool.get("type") != "browser_search" for tool in gemini_payload["tools"])
     assert "citation_options" not in gemini_payload
     assert gemini_payload["tool_choice"] == "auto"
-    assert gemini_payload["messages"][-1] == {"role": "user", "content": "hello"}
+    assert gemini_payload["messages"][-1] == {"role": "user", "content": "what's the weather like?"}
     assert gemini_payload["temperature"] == 0.55 and gemini_payload["max_tokens"] == 450
     messages = [record.getMessage() for record in caplog.records]
     assert any(
@@ -1160,18 +1158,17 @@ async def test_reply_drops_browser_search_when_falling_back_to_qwen(monkeypatch)
     reply = await brain.reply([], "what is the latest news?")
     assert reply == "The latest headline is out, sir."
     primary, fallback = seen
-    # The primary gpt-oss call offers browser_search after the 14 function tools.
+    # "what is the latest news?" routes to the search group only: web_search on both models,
+    # with browser_search appended after it on the primary gpt-oss call.
     assert primary["model"] == "openai/gpt-oss-20b"
+    assert [tool["function"]["name"] for tool in primary["tools"] if "function" in tool] == ["web_search"]
     assert primary["tools"][-1] == {"type": "browser_search"}
-    assert any("function" in tool for tool in primary["tools"])
     assert primary["citation_options"] == "disabled"
     assert primary["tool_choice"] == "auto"
-    # qwen keeps the function tools (pc_bridge and phone tools) but never gets browser_search.
+    # qwen keeps the routed function tool (web_search) but never gets browser_search.
     assert fallback["model"] == "qwen/qwen3.8-27b"
-    assert [tool["function"]["name"] for tool in fallback["tools"]] == [
-        tool["function"]["name"] for tool in primary["tools"] if "function" in tool
-    ]
-    assert len(fallback["tools"]) == 14
+    assert [tool["function"]["name"] for tool in fallback["tools"]] == ["web_search"]
+    assert len(fallback["tools"]) == 1
     assert "citation_options" not in fallback
     assert fallback["tool_choice"] == "auto"
 
@@ -2273,4 +2270,166 @@ async def test_reply_keeps_short_history_untouched():
         {"role": "assistant", "content": "Good evening, sir."},
         {"role": "user", "content": "how are you?"},
     ]
+
+
+# --------------------------------------------------------------------------- tool router + memory gating
+def test_every_tool_schema_belongs_to_exactly_one_router_group():
+    import app.brain as brain_module
+
+    grouped = [name for names in brain_module.TOOL_GROUPS.values() for name in names]
+    assert len(grouped) == len(set(grouped))
+    assert set(grouped) == {schema["function"]["name"] for schema in brain_module.ALL_TOOL_SCHEMAS}
+    # Every group has keywords, and selecting "remind me ..." yields exactly the reminder tools.
+    assert set(brain_module.TOOL_GROUP_KEYWORDS) == set(brain_module.TOOL_GROUPS)
+    assert [
+        schema["function"]["name"]
+        for schema in brain_module.select_tool_schemas("remind me in 5 minutes to take my medicine")
+    ] == ["set_reminder", "list_reminders", "cancel_reminder"]
+
+
+def test_tool_router_gives_short_acks_no_groups_even_mid_reminder():
+    import app.brain as brain_module
+
+    assistant_asked = [{"role": "assistant", "content": "Shall I set a reminder for 9 PM?"}]
+    for text in ("oki", "ok", "okay thanks", "got it", "thank you", "cool", "done", "yes", "no"):
+        assert brain_module.select_tool_groups(text) == []
+        # An ack never pulls reminders back in, even right after JARVIS mentioned a reminder.
+        assert brain_module.select_tool_groups(text, assistant_asked) == []
+        assert brain_module.select_tool_schemas(text, assistant_asked) == []
+
+
+def test_tool_router_gives_casual_chat_no_groups():
+    import app.brain as brain_module
+
+    for text in ("hello", "how are you?", "tell me a joke", "and now?", "good evening", ""):
+        assert brain_module.select_tool_groups(text) == []
+        assert brain_module.select_tool_schemas(text) == []
+
+
+def test_tool_router_matches_each_group_by_keyword():
+    import app.brain as brain_module
+
+    examples = {
+        "weather": "what's the weather like in Islamabad?",
+        "pc": "open chrome on my laptop",
+        "music": "play a song on spotify",
+        "time": "what time is it?",
+        "search": "who won the match?",
+        "memory": "remember that my dog is called Max",
+        "calendar": "what's on my calendar today?",
+        "reminders": "remind me in 5 minutes to take my medicine",
+        "email": "check my gmail",
+    }
+    for group, text in examples.items():
+        assert group in brain_module.select_tool_groups(text)
+        wanted = set(brain_module.TOOL_GROUPS[group])
+        picked = {schema["function"]["name"] for schema in brain_module.select_tool_schemas(text)}
+        assert wanted <= picked
+
+
+def test_tool_router_keeps_reminders_attached_after_a_reminder_message():
+    import app.brain as brain_module
+
+    history = [
+        {"role": "user", "content": "remind me to call Ali"},
+        {"role": "assistant", "content": "What time should I set the reminder for?"},
+    ]
+    assert brain_module.select_tool_groups("at nine", history) == ["reminders"]
+    assert brain_module.select_tool_groups("nine thirty", history) == ["reminders"]
+    # A message that also matches another group gets both.
+    groups = brain_module.select_tool_groups("at nine, check my gmail too", history)
+    assert "reminders" in groups and "email" in groups
+    # A reminder call note also keeps reminders attached on an outbound reminder call.
+    note = "You placed this outbound call to remind Owner about: 'take your medicine'."
+    assert brain_module.select_tool_groups("why did you call?", [], [note]) == ["reminders"]
+    # Without a reminder in the previous message the group is not attached.
+    assert brain_module.select_tool_groups(
+        "at nine", [{"role": "assistant", "content": "Sure, anything else?"}]
+    ) == []
+
+
+async def test_reply_sends_no_function_tools_for_short_ack():
+    seen: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(json.loads(request.content))
+        return chat_response("Very good, sir.")
+
+    brain = make_brain(handler)
+    history = [
+        {"role": "user", "content": "remind me in 5 minutes to take my medicine"},
+        {"role": "assistant", "content": "Shall I set a reminder for that?"},
+    ]
+    reply = await brain.reply(history, "oki")
+    assert reply == "Very good, sir."
+    payload = seen[0]
+    # Zero function tools and no tool_choice; only Groq's server-side browser_search remains.
+    assert [tool for tool in payload["tools"] if tool.get("type") == "function"] == []
+    assert payload["tools"] == [{"type": "browser_search"}]
+    assert "tool_choice" not in payload
+
+
+async def test_reply_sends_only_reminder_tools_for_remind_me():
+    seen: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(json.loads(request.content))
+        return chat_response("I'll remind you, sir.")
+
+    brain = make_brain(handler)
+    await brain.reply([], "remind me in 5 minutes to take my medicine")
+    payload = seen[0]
+    assert [tool["function"]["name"] for tool in payload["tools"] if "function" in tool] == [
+        "set_reminder", "list_reminders", "cancel_reminder",
+    ]
+    assert payload["tool_choice"] == "auto"
+    assert payload["tools"][-1] == {"type": "browser_search"}
+
+
+async def test_reply_sends_no_tools_key_to_qwen_when_no_function_tools_route(monkeypatch):
+    seen: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        seen.append(payload)
+        if payload["model"] == "openai/gpt-oss-20b":
+            return httpx.Response(429, json={"error": {"message": "Rate limit reached"}})
+        return chat_response("Very good, sir.")
+
+    import app.brain as brain_module
+
+    async def fake_sleep(seconds: float) -> None:
+        raise AssertionError("a fallback was available; nothing should sleep")
+
+    monkeypatch.setattr(brain_module.asyncio, "sleep", fake_sleep)
+    brain = make_brain(handler, fallback_models=["qwen/qwen3.8-27b"])
+    assert await brain.reply([], "oki") == "Very good, sir."
+    primary, fallback = seen
+    assert "tool_choice" not in primary and "tool_choice" not in fallback
+    # gpt-oss still gets its server-side browser_search; qwen gets no tools key at all.
+    assert primary["tools"] == [{"type": "browser_search"}]
+    assert "tools" not in fallback and "citation_options" not in fallback
+
+
+async def test_memory_context_is_skipped_when_not_relevant():
+    seen: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(json.loads(request.content))
+        return chat_response("At your service, sir.")
+
+    brain = make_brain(handler)
+    context = "THINGS YOU REMEMBER ABOUT THE CALLER FROM PREVIOUS CALLS\n- The caller prefers tea over coffee."
+    await brain.reply([], "hello", memory_context=context)
+    assert "THINGS YOU REMEMBER" not in seen[0]["messages"][0]["content"]
+    # A shared meaningful word ("tea") makes the stored facts relevant.
+    await brain.reply([], "do you think I would like tea?", memory_context=context)
+    assert context in seen[1]["messages"][0]["content"]
+    # Asking about memory always injects them.
+    await brain.reply([], "what do you remember?", memory_context=context)
+    assert context in seen[2]["messages"][0]["content"]
+    # An unrelated question stays lean.
+    await brain.reply([], "what's the weather like?", memory_context=context)
+    assert "THINGS YOU REMEMBER" not in seen[3]["messages"][0]["content"]
+
 
