@@ -311,6 +311,18 @@ RATE_LIMIT_RETRY_DELAYS = (2.0, 3.5)
 # exactly like a 429 instead of giving up on the first model.
 TOKEN_LIMIT_STATUS = 413
 RATE_LIMIT_STATUSES = (429, TOKEN_LIMIT_STATUS)
+# Groq answers HTTP 400 with "tool call validation failed" / "was not in request.tools" when a
+# model invents a tool call that was never offered (for example gpt-oss trying to call its
+# built-in "repo_browser.run_code"). The request itself is valid, so the wrapper logs a warning
+# and falls through to the next fallback model (then Gemini if configured), or retries once,
+# instead of failing the whole turn.
+INVALID_TOOL_CALL_MARKERS = (
+    "tool call validation failed",
+    "was not in request.tools",
+    "not in request.tools",
+    "attempted to call tool",
+    "tool_use_failed",
+)
 
 # History sent to the model is slightly trimmed: the system prompt plus tool schemas already
 # take most of a tight fallback model's per-minute token budget, so older turns and very long
@@ -682,6 +694,14 @@ def _friendly_provider_error(provider: str, status: int, detail: str, what: str)
     return f"{provider} could not handle {what}" + (f": {detail}" if detail else ".")
 
 
+def _is_invalid_tool_call_error(status: int, detail: str, raw_body: str = "") -> bool:
+    """True for Groq's HTTP 400 rejecting a model's invented (hallucinated) tool call."""
+    if status != 400:
+        return False
+    haystack = f"{detail or ''} {raw_body or ''}".lower()
+    return any(marker in haystack for marker in INVALID_TOOL_CALL_MARKERS)
+
+
 def _friendly_groq_error(status: int, detail: str, what: str) -> str:
     return _friendly_provider_error("Groq", status, detail, what)
 
@@ -1009,6 +1029,10 @@ class JarvisBrain:
         # still rate-limited after every retry, we confirm that completed action instead of
         # apologising and leaving the caller unsure whether it ran.
         last_tool_success: tuple[str, dict] | None = None
+        # Tool calls that already completed in this turn, keyed by (name, arguments). If a
+        # fallback/retried model repeats an identical call, the earlier result is reused instead
+        # of running the action twice (for example sending the same email or reminder again).
+        completed_calls: dict[tuple[str, str], str] = {}
         for round_index in range(MAX_TOOL_ROUNDS + 1):
             # The first MAX_TOOL_ROUNDS rounds may call function tools; the last round forces a plain
             # answer. (Groq's server-side browser_search is added per model inside _post and is
@@ -1054,6 +1078,21 @@ class JarvisBrain:
                     function = function if isinstance(function, dict) else {}
                     name = str(function.get("name") or "")
                     arguments = _parse_arguments(function.get("arguments"))
+                    call_key = (name, json.dumps(arguments, ensure_ascii=False, sort_keys=True))
+                    if call_key in completed_calls:
+                        # A fallback/retried model repeated a call that already succeeded: reuse its
+                        # result rather than running the action a second time.
+                        logger.info(
+                            "tool %s(%s) already succeeded in this turn; skipping the duplicate",
+                            name, json.dumps(arguments, ensure_ascii=False)[:140],
+                        )
+                        messages.append({
+                            "role": "tool",
+                            "tool_call_id": str(call.get("id") or ""),
+                            "name": name,
+                            "content": completed_calls[call_key],
+                        })
+                        continue
                     if on_tool is not None:
                         try:
                             await on_tool(name, arguments)
@@ -1063,13 +1102,16 @@ class JarvisBrain:
                     ok = result.get("ok") if isinstance(result, dict) else True
                     if isinstance(result, dict) and result.get("ok") is True:
                         last_tool_success = (name, result)
+                    content = result if isinstance(result, str) else json.dumps(result, ensure_ascii=False)
+                    if ok is not False:
+                        completed_calls[call_key] = content
                     logger.info("tool %s(%s) -> ok=%s", name, json.dumps(arguments, ensure_ascii=False)[:140], ok)
                     messages.append({
                         "role": "tool",
                         "tool_call_id": str(call.get("id") or ""),
                         "name": name,
                         # Local phone tools return compact plain text; weather/bridge tools return dicts.
-                        "content": result if isinstance(result, str) else json.dumps(result, ensure_ascii=False),
+                        "content": content,
                     })
                 continue
             content = message.get("content")
@@ -1254,6 +1296,7 @@ class JarvisBrain:
         last_was_rate_limit = False
         rate_limit_retries = 0
         short_retry_used = False
+        invalid_tool_retry_used = False
         # Only chat completions carry a model to switch; everything else has a single attempt target.
         chain: list[str | None] = list(self.model_chain) if (json_body is not None and self.model_chain) else [None]
         model_index = 0
@@ -1267,6 +1310,7 @@ class JarvisBrain:
                 body = with_browser_search(body, body.get("model"))
             rate_limited = False
             limit_status = 0
+            invalid_tool_call = False
             try:
                 response = await self._client.post(url, headers=headers, json=body, files=files, data=data)
             except httpx.HTTPError as exc:
@@ -1275,12 +1319,18 @@ class JarvisBrain:
                 if response.status_code == 200:
                     return response
                 detail = _error_message(response)
-                if response.status_code not in (*RATE_LIMIT_STATUSES, 500, 502, 503, 504):
+                if _is_invalid_tool_call_error(response.status_code, detail, response.text):
+                    # Hallucinated tool call (HTTP 400): the request is fine, the model's output is
+                    # not. Handle it like a rate limit below (next model, then Gemini, then one retry).
+                    invalid_tool_call = True
+                    last_problem = _friendly_groq_error(response.status_code, detail, what)
+                elif response.status_code not in (*RATE_LIMIT_STATUSES, 500, 502, 503, 504):
                     raise BrainError(_friendly_groq_error(response.status_code, detail, what))
-                last_problem = _friendly_groq_error(response.status_code, detail, what)
-                rate_limited = response.status_code in RATE_LIMIT_STATUSES
-                if rate_limited:
-                    limit_status = response.status_code
+                else:
+                    last_problem = _friendly_groq_error(response.status_code, detail, what)
+                    rate_limited = response.status_code in RATE_LIMIT_STATUSES
+                    if rate_limited:
+                        limit_status = response.status_code
             last_was_rate_limit = rate_limited
             if rate_limited:
                 label = _limit_label(limit_status)
@@ -1321,6 +1371,34 @@ class JarvisBrain:
                     )
                 await asyncio.sleep(delay)
                 continue
+            if invalid_tool_call:
+                # A hallucinated tool call (like "repo_browser.run_code" which was not offered):
+                # walk to the next fallback model first, then Gemini if configured, and without
+                # either retry the whole chain once so a single bad generation does not fail the turn.
+                if model_index + 1 < len(chain):
+                    next_model = chain[model_index + 1]
+                    logger.warning(
+                        "Groq rejected a hallucinated tool call on %s; falling back to %s (%s)",
+                        model, next_model, what,
+                    )
+                    model_index += 1
+                    continue
+                if self._gemini_api_key and json_body is not None:
+                    logger.warning(
+                        "Groq rejected a hallucinated tool call on all %d models (%s) while handling %s; falling back to Gemini",
+                        len(chain), ", ".join(str(name) for name in chain), what,
+                    )
+                    return await self._post_gemini(json_body, what=what)
+                if invalid_tool_retry_used:
+                    break
+                invalid_tool_retry_used = True
+                model_index = 0
+                logger.warning(
+                    "Groq rejected a hallucinated tool call on %s while handling %s; retrying once",
+                    model, what,
+                )
+                await asyncio.sleep(RETRY_DELAY_SECONDS)
+                continue
             if short_retry_used:
                 break
             short_retry_used = True
@@ -1348,12 +1426,14 @@ class JarvisBrain:
         last_was_rate_limit = False
         rate_limit_retries = 0
         short_retry_used = False
+        invalid_tool_retry_used = False
         model_index = 0
         while True:
             model = chain[model_index]
             body = with_browser_search({**json_body, "model": model}, model)
             rate_limited = False
             limit_status = 0
+            invalid_tool_call = False
             try:
                 response = await self._client.post(url, headers=headers, json=body)
             except httpx.HTTPError as exc:
@@ -1362,12 +1442,16 @@ class JarvisBrain:
                 if response.status_code == 200:
                     return response
                 detail = _error_message(response)
-                if response.status_code not in (*RATE_LIMIT_STATUSES, 500, 502, 503, 504):
+                if _is_invalid_tool_call_error(response.status_code, detail, response.text):
+                    invalid_tool_call = True
+                    last_problem = _friendly_gemini_error(response.status_code, detail, what)
+                elif response.status_code not in (*RATE_LIMIT_STATUSES, 500, 502, 503, 504):
                     raise BrainError(_friendly_gemini_error(response.status_code, detail, what))
-                last_problem = _friendly_gemini_error(response.status_code, detail, what)
-                rate_limited = response.status_code in RATE_LIMIT_STATUSES
-                if rate_limited:
-                    limit_status = response.status_code
+                else:
+                    last_problem = _friendly_gemini_error(response.status_code, detail, what)
+                    rate_limited = response.status_code in RATE_LIMIT_STATUSES
+                    if rate_limited:
+                        limit_status = response.status_code
             last_was_rate_limit = rate_limited
             if rate_limited:
                 label = _limit_label(limit_status)
@@ -1392,6 +1476,25 @@ class JarvisBrain:
                     rate_limit_retries, len(RATE_LIMIT_RETRY_DELAYS), delay,
                 )
                 await asyncio.sleep(delay)
+                continue
+            if invalid_tool_call:
+                if model_index + 1 < len(chain):
+                    next_model = chain[model_index + 1]
+                    logger.warning(
+                        "Gemini rejected a hallucinated tool call on %s; falling back to %s (%s)",
+                        model, next_model, what,
+                    )
+                    model_index += 1
+                    continue
+                if invalid_tool_retry_used:
+                    break
+                invalid_tool_retry_used = True
+                model_index = 0
+                logger.warning(
+                    "Gemini rejected a hallucinated tool call on %s while handling %s; retrying once",
+                    model, what,
+                )
+                await asyncio.sleep(RETRY_DELAY_SECONDS)
                 continue
             if short_retry_used:
                 break

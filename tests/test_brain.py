@@ -2537,5 +2537,154 @@ def test_tool_router_matches_natural_call_reminder_phrasing():
         assert brain_module.select_tool_schemas(text) == []
 
 
+# --------------------------------------------------------------------------- hallucinated tool calls
+HALLUCINATED_TOOL_ERROR = {
+    "error": {
+        "message": "Tool call validation failed: attempted to call tool 'repo_browser.run_code' "
+        "which was not in request.tools",
+        "type": "invalid_request_error",
+        "code": "tool_use_failed",
+    }
+}
+
+
+async def test_groq_hallucinated_tool_call_falls_back_to_next_model(caplog):
+    models_tried: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        model = json.loads(request.content)["model"]
+        models_tried.append(model)
+        if model == "openai/gpt-oss-120b":
+            return httpx.Response(400, json=HALLUCINATED_TOOL_ERROR)
+        return chat_response("All good on the fallback, sir.")
+
+    brain = make_brain(
+        handler, chat_model="openai/gpt-oss-120b", fallback_models=["qwen/qwen3.8-27b"]
+    )
+    with caplog.at_level(logging.WARNING, logger="jarvis.brain"):
+        reply = await brain.reply([], "what's the latest news?")
+
+    assert reply == "All good on the fallback, sir."
+    # gpt-oss-120b invented a repo_browser.run_code call; the wrapper moved straight to the next model.
+    assert models_tried == ["openai/gpt-oss-120b", "qwen/qwen3.8-27b"]
+    messages = [record.getMessage() for record in caplog.records]
+    assert any(
+        "Groq rejected a hallucinated tool call on openai/gpt-oss-120b; falling back to qwen/qwen3.8-27b"
+        in message
+        for message in messages
+    )
+
+
+async def test_groq_hallucinated_tool_call_uses_gemini_when_every_groq_model_fails(caplog):
+    groq_payloads: list[dict] = []
+    gemini_requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url).startswith(GEMINI_TEST_URL):
+            gemini_requests.append(request)
+            return chat_response("Gemini recovered, sir.")
+        groq_payloads.append(json.loads(request.content))
+        return httpx.Response(400, json=HALLUCINATED_TOOL_ERROR)
+
+    brain = make_brain(
+        handler,
+        fallback_models=["openai/gpt-oss-120b"],
+        gemini_api_key="gemini-test-key",
+        gemini_base_url=GEMINI_TEST_URL + "/",
+    )
+    with caplog.at_level(logging.WARNING, logger="jarvis.brain"):
+        reply = await brain.reply([], "open youtube on my laptop")
+
+    assert reply == "Gemini recovered, sir."
+    assert [payload["model"] for payload in groq_payloads] == ["openai/gpt-oss-20b", "openai/gpt-oss-120b"]
+    assert len(gemini_requests) == 1
+    messages = [record.getMessage() for record in caplog.records]
+    assert any(
+        "Groq rejected a hallucinated tool call on all 2 models (openai/gpt-oss-20b, openai/gpt-oss-120b) "
+        "while handling the conversation; falling back to Gemini" in message
+        for message in messages
+    )
+
+
+async def test_groq_hallucinated_tool_call_retries_once_without_failing_the_turn(monkeypatch, caplog):
+    attempts: list[str] = []
+    sleeps: list[float] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        attempts.append(json.loads(request.content)["model"])
+        if len(attempts) == 1:
+            return httpx.Response(400, json=HALLUCINATED_TOOL_ERROR)
+        return chat_response("Safe on the retry, sir.")
+
+    import app.brain as brain_module
+
+    async def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+
+    monkeypatch.setattr(brain_module.asyncio, "sleep", fake_sleep)
+    brain = make_brain(handler, fallback_models=[])
+    with caplog.at_level(logging.WARNING, logger="jarvis.brain"):
+        reply = await brain.reply([], "what's the latest news?")
+
+    assert reply == "Safe on the retry, sir."
+    assert attempts == ["openai/gpt-oss-20b", "openai/gpt-oss-20b"]
+    assert sleeps == [0.8]
+    assert any(
+        "Groq rejected a hallucinated tool call on openai/gpt-oss-20b while handling the conversation; retrying once"
+        in record.getMessage()
+        for record in caplog.records
+    )
+
+
+def test_invalid_tool_call_error_detection_is_limited_to_http_400_tool_messages():
+    from app.brain import _is_invalid_tool_call_error
+
+    assert _is_invalid_tool_call_error(
+        400, "Tool call validation failed: attempted to call tool 'repo_browser.run_code' which was not in request.tools"
+    )
+    assert _is_invalid_tool_call_error(400, "tool_use_failed")
+    assert not _is_invalid_tool_call_error(400, "Invalid API Key")
+    assert not _is_invalid_tool_call_error(401, "attempted to call tool 'repo_browser.run_code' which was not in request.tools")
+    assert not _is_invalid_tool_call_error(500, "tool call validation failed")
+
+
+async def test_reply_does_not_run_a_succeeded_tool_twice_when_a_model_repeats_it(monkeypatch):
+    from app import tools
+
+    sent: list = []
+    send_arguments = {
+        "mailbox_name": "Work", "to_address": "ali@example.com", "subject": "Re: Dinner tonight?",
+        "body": "Yes, eight works.", "in_reply_to": "<abc123@example.com>",
+    }
+
+    def fake_send(mailbox_name, to_address, subject, body, in_reply_to=None):
+        sent.append((mailbox_name, to_address, subject, body, in_reply_to))
+        return "Sent the reply to ali@example.com from the Work mailbox: Re: Dinner tonight?."
+
+    monkeypatch.setattr(tools, "send_email", fake_send)
+    requests: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        requests.append(payload)
+        if len(requests) == 1:
+            return chat_response(tool_calls=[tool_call("send_email", send_arguments, "call_1")])
+        if len(requests) == 2:
+            # The model repeats the identical call that already succeeded in this turn.
+            return chat_response(tool_calls=[tool_call("send_email", send_arguments, "call_2")])
+        return chat_response("Sent once, sir.")
+
+    brain = make_brain(handler)
+    reply = await brain.reply([], "reply to Ali and tell him eight works")
+
+    assert reply == "Sent once, sir."
+    assert len(sent) == 1
+    # The duplicate call received the earlier result as its tool message instead of running again.
+    tool_messages = [message for message in requests[2]["messages"] if message["role"] == "tool"]
+    assert [message["tool_call_id"] for message in tool_messages] == ["call_1", "call_2"]
+    assert all("Sent the reply" in message["content"] for message in tool_messages)
+
+
+
 
 
