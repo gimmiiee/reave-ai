@@ -2507,4 +2507,35 @@ async def test_reply_runs_send_email_when_a_bare_yes_confirms_a_pending_send(mon
     assert [message["role"] for message in requests[1]["messages"][-2:]] == ["assistant", "tool"]
 
 
+def test_tool_router_matches_natural_call_reminder_phrasing():
+    import app.brain as brain_module
+
+    phrase = "Call me in a minute and say that today is off from scienta academy"
+    # The spoken phrase selects the reminders group and nothing else.
+    assert brain_module.select_tool_groups(phrase) == ["reminders"]
+    assert [
+        schema["function"]["name"] for schema in brain_module.select_tool_schemas(phrase)
+    ] == ["set_reminder", "list_reminders", "cancel_reminder"]
+    # Natural call-reminder and relative-time phrasings all attach the reminders group.
+    for text in (
+        "Call me in a minute and say that today is off from scienta academy",
+        "ring me in 10 minutes",
+        "phone me in 1 minute",
+        "wake me in 2 hours",
+        "call me in a few minutes",
+        "call me in 1 minute",
+        "call me in 5 mins",
+        "call me in 2 hrs",
+        "call me in 30 sec",
+        "call me in 1 hour",
+        "call me in 10 seconds",
+    ):
+        assert "reminders" in brain_module.select_tool_groups(text), text
+    # Bare acks still send zero tools.
+    for text in ("ok", "oki", "thanks"):
+        assert brain_module.select_tool_groups(text) == []
+        assert brain_module.select_tool_schemas(text) == []
+
+
+
 

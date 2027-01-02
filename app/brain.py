@@ -447,7 +447,8 @@ TOOL_GROUP_KEYWORDS: dict[str, tuple[str, ...]] = {
     ),
     "reminders": (
         "remind", "reminds", "reminded", "reminding", "reminder", "reminders", "snooze",
-        "snoozed", "nudge", "timer", "alarm", "wake me",
+        "snoozed", "nudge", "timer", "alarm", "wake me", "call me", "ring me", "phone me",
+        "in a minute", "in 1 minute", "in a few minutes",
     ),
     "email": (
         "email", "emails", "e-mail", "e-mails", "mail", "mails", "mailbox", "mailboxes",
@@ -467,6 +468,13 @@ def _keyword_re(words: tuple[str, ...]) -> re.Pattern[str]:
 
 TOOL_GROUP_PATTERNS: dict[str, re.Pattern[str]] = {
     group: _keyword_re(words) for group, words in TOOL_GROUP_KEYWORDS.items()
+}
+# Extra regex patterns for phrasing a fixed keyword cannot cover, such as "in 5 minutes",
+# "in 1 minute", "in 2 hrs" or "in 30 sec" for reminders.
+TOOL_GROUP_EXTRA_PATTERNS: dict[str, tuple[re.Pattern[str], ...]] = {
+    "reminders": (
+        re.compile(r"\bin\s+\d+\s*(?:minute|min|hour|hr|second|sec)s?\b", re.I),
+    ),
 }
 _MEMORY_QUERY_RE = TOOL_GROUP_PATTERNS["memory"]
 _REMINDER_MENTION_RE = _keyword_re(
@@ -593,7 +601,11 @@ def select_tool_groups(
     email_confirm = _is_email_confirmation(text) and _email_confirmation_pending(history)
     if _is_short_ack(text):
         return ["email"] if email_confirm else []
-    groups = [group for group, pattern in TOOL_GROUP_PATTERNS.items() if pattern.search(text)]
+    groups = [
+        group for group, pattern in TOOL_GROUP_PATTERNS.items()
+        if pattern.search(text)
+        or any(extra.search(text) for extra in TOOL_GROUP_EXTRA_PATTERNS.get(group, ()))
+    ]
     if "reminders" not in groups and _reminder_in_progress(history, notes):
         groups.append("reminders")
     if "email" not in groups and email_confirm:
