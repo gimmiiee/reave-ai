@@ -902,11 +902,17 @@ async def test_gemini_fallback_continues_after_a_tool_round_succeeds(monkeypatch
     assert bridge_calls == [{"action": "open_url", "target": "https://example.com", "text": ""}]
     assert sleeps == []
     assert len(gemini_payloads) == 1 and gemini_payloads[0]["model"] == "gemini-3.5-flash-lite"
-    tool_messages = [m for m in gemini_payloads[0]["messages"] if m.get("role") == "tool"]
-    assert len(tool_messages) == 1
-    result = json.loads(tool_messages[0]["content"])
-    assert result["ok"] is True and result["message"] == "Opened https://example.com."
-    assert tool_messages[0]["name"] == "pc_command"
+    # Gemini's OpenAI-compatible endpoint rejects replayed tool_calls without its own
+    # thought_signature, so the tool round is folded into plain assistant text instead.
+    gemini_messages = gemini_payloads[0]["messages"]
+    assert all(message.get("role") != "tool" for message in gemini_messages)
+    assert all("tool_calls" not in message for message in gemini_messages)
+    folded = gemini_messages[-1]
+    assert folded["role"] == "assistant"
+    assert "I called the pc_command tool with" in folded["content"]
+    assert "https://example.com" in folded["content"]
+    assert '"ok": true' in folded["content"]
+    assert "Opened https://example.com." in folded["content"]
 
 
 async def test_reply_rate_limit_after_a_successful_tool_confirms_it_instead_of_apologising(monkeypatch, caplog):
@@ -2683,6 +2689,111 @@ async def test_reply_does_not_run_a_succeeded_tool_twice_when_a_model_repeats_it
     tool_messages = [message for message in requests[2]["messages"] if message["role"] == "tool"]
     assert [message["tool_call_id"] for message in tool_messages] == ["call_1", "call_2"]
     assert all("Sent the reply" in message["content"] for message in tool_messages)
+
+
+# --------------------------------------------------------------------------- Gemini tool history
+def test_gemini_plain_tool_history_folds_tool_calls_and_results_without_mutating_input():
+    from app.brain import _gemini_plain_tool_history
+
+    messages = [
+        {"role": "system", "content": "SYSTEM"},
+        {"role": "user", "content": "who won the match?"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                tool_call("web_search", {"query": "pakistan cricket score"}, "call_1"),
+                tool_call("get_weather", {"location": "Lahore"}, "call_2"),
+            ],
+        },
+        {"role": "tool", "tool_call_id": "call_2", "name": "get_weather", "content": '{"ok": true, "temperature_c": 24}'},
+        {"role": "tool", "tool_call_id": "call_1", "name": "web_search", "content": "Pakistan won by five wickets."},
+    ]
+    folded = _gemini_plain_tool_history(messages)
+
+    assert [message["role"] for message in folded] == ["system", "user", "assistant"]
+    assert folded[0] == {"role": "system", "content": "SYSTEM"}
+    assert folded[1] == {"role": "user", "content": "who won the match?"}
+    text = folded[2]["content"]
+    assert "tool_calls" not in folded[2] and "tool_call_id" not in folded[2]
+    # Each tool call is matched to its result by id, even when results arrive out of order.
+    assert "I called the web_search tool with" in text and "pakistan cricket score" in text
+    assert "It returned: Pakistan won by five wickets." in text
+    assert "I called the get_weather tool with" in text
+    assert 'It returned: {"ok": true, "temperature_c": 24}' in text
+    # The caller's messages are untouched, so normal Groq payloads stay exactly as they were.
+    assert "tool_calls" in messages[2] and messages[3]["role"] == "tool" and messages[4]["role"] == "tool"
+
+
+async def test_gemini_fallback_mid_turn_after_groq_tool_call_folds_tool_history(monkeypatch, caplog):
+    from app import tools
+
+    monkeypatch.setattr(tools, "web_search", lambda query: "Pakistan won by five wickets.")
+    groq_calls: list[dict] = []
+    gemini_payloads: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url).startswith(GEMINI_TEST_URL):
+            payload = json.loads(request.content)
+            gemini_payloads.append(payload)
+            # Mimic Gemini's OpenAI-compatible endpoint: replayed tool_calls or tool messages
+            # without a Gemini thought_signature are rejected with HTTP 400.
+            for message in payload["messages"]:
+                if (message.get("role") == "assistant" and message.get("tool_calls")) or message.get("role") == "tool":
+                    return httpx.Response(400, json={"error": {
+                        "message": "Function call is missing a thought_signature in functionCall parts.",
+                        "type": "invalid_request_error",
+                    }})
+            return chat_response("Pakistan won by five wickets, sir.")
+        payload = json.loads(request.content)
+        groq_calls.append(payload)
+        if payload["model"] == "openai/gpt-oss-20b" and len(groq_calls) == 1:
+            return chat_response(tool_calls=[tool_call("web_search", {"query": "pakistan cricket score"})])
+        return httpx.Response(429, json={"error": {"message": "Rate limit reached"}})
+
+    import app.brain as brain_module
+
+    async def fake_sleep(seconds: float) -> None:
+        raise AssertionError("Gemini was configured; nothing should sleep")
+
+    monkeypatch.setattr(brain_module.asyncio, "sleep", fake_sleep)
+    brain = make_brain(
+        handler,
+        fallback_models=["openai/gpt-oss-120b", "qwen/qwen3.8-27b"],
+        gemini_api_key="gemini-test-key",
+        gemini_base_url=GEMINI_TEST_URL + "/",
+    )
+    with caplog.at_level(logging.WARNING, logger="jarvis.brain"):
+        reply = await brain.reply([], "who won the cricket match?")
+
+    assert reply == "Pakistan won by five wickets, sir."
+    # Groq executed web_search on the first round; every Groq model was rate-limited on the
+    # follow-up round, so that follow-up was handed to Gemini.
+    assert [payload["model"] for payload in groq_calls] == [
+        "openai/gpt-oss-20b",
+        "openai/gpt-oss-20b", "openai/gpt-oss-120b", "qwen/qwen3.8-27b",
+    ]
+    assert len(gemini_payloads) == 1
+    gemini = gemini_payloads[0]
+    # Gemini never receives raw tool_calls / tool_call_id fields (so no thought_signature 400).
+    assert all("tool_calls" not in message for message in gemini["messages"])
+    assert all(message.get("role") != "tool" for message in gemini["messages"])
+    assert all("tool_call_id" not in message for message in gemini["messages"])
+    # The tool call and its result are folded into one concise assistant text block.
+    folded = gemini["messages"][-1]
+    assert folded["role"] == "assistant" and "tool_calls" not in folded
+    assert "I called the web_search tool with" in folded["content"]
+    assert "pakistan cricket score" in folded["content"]
+    assert "It returned: Pakistan won by five wickets." in folded["content"]
+    assert gemini["messages"][-2] == {"role": "user", "content": "who won the cricket match?"}
+    # The Groq follow-up payload still had the real tool protocol untouched.
+    groq_followup = groq_calls[1]
+    assert any("tool_calls" in message for message in groq_followup["messages"])
+    assert any(message.get("role") == "tool" for message in groq_followup["messages"])
+    assert any(
+        "falling back to Gemini" in record.getMessage() for record in caplog.records
+    )
+
 
 
 

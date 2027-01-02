@@ -678,6 +678,88 @@ def _trim_history(messages: list[dict]) -> list[dict]:
     return result
 
 
+def _plain_content(value: Any) -> str:
+    if isinstance(value, str):
+        return value
+    if value is None:
+        return ""
+    try:
+        return json.dumps(value, ensure_ascii=False)
+    except (TypeError, ValueError):  # pragma: no cover - defensive
+        return str(value)
+
+
+def _gemini_plain_tool_history(messages: list[dict]) -> list[dict]:
+    """Rewrite OpenAI-style assistant tool_calls + tool messages as plain text turns.
+
+    Gemini's OpenAI-compatible endpoint rejects replayed functionCall parts that lack a Gemini
+    thought_signature (HTTP 400 "Function call is missing a thought_signature in functionCall
+    parts") when a turn falls back to Gemini after Groq already executed a tool. Folding the
+    calls and their results into ordinary assistant text keeps the history readable without the
+    raw tool_calls / tool_call_id fields, so Gemini can write the final reply. Unrelated
+    messages (and normal Groq payloads) are left untouched.
+    """
+    result: list[dict] = []
+    index = 0
+    while index < len(messages):
+        item = messages[index]
+        index += 1
+        if not isinstance(item, dict):
+            continue
+        message = dict(item)
+        role = message.get("role")
+        message.pop("tool_call_id", None)
+        if role == "tool":
+            # A stray tool result: keep its text, drop the protocol fields.
+            content = _plain_content(message.get("content")).strip()
+            if content:
+                result.append({"role": "user", "content": f"Tool result: {content}"})
+            continue
+        tool_calls = message.get("tool_calls")
+        if role != "assistant" or not isinstance(tool_calls, list) or not tool_calls:
+            result.append(message)
+            continue
+        message.pop("tool_calls", None)
+        # Collect the tool results that follow this assistant turn, matching ids when present.
+        results: dict[str, str] = {}
+        unmatched: list[str] = []
+        while index < len(messages) and isinstance(messages[index], dict) and messages[index].get("role") == "tool":
+            tool_message = messages[index]
+            index += 1
+            content = _plain_content(tool_message.get("content")).strip()
+            call_id = str(tool_message.get("tool_call_id") or "")
+            if call_id:
+                results[call_id] = content
+            else:
+                unmatched.append(content)
+        blocks: list[str] = []
+        lead = _plain_content(message.get("content")).strip()
+        if lead:
+            blocks.append(lead)
+        for call in tool_calls:
+            function = call.get("function") if isinstance(call, dict) else None
+            function = function if isinstance(function, dict) else {}
+            name = str(function.get("name") or "a tool")
+            arguments = function.get("arguments")
+            arguments_text = arguments if isinstance(arguments, str) else _plain_content(arguments or {})
+            call_id = str(call.get("id") or "")
+            if call_id and call_id in results:
+                output = results.pop(call_id)
+            elif unmatched:
+                output = unmatched.pop(0)
+            else:
+                output = ""
+            block = f"I called the {name} tool with {arguments_text}."
+            if output:
+                block += f"\nIt returned: {output}"
+            blocks.append(block)
+        blocks.extend(unmatched)
+        blocks.extend(results.values())
+        if blocks:
+            result.append({"role": "assistant", "content": "\n\n".join(blocks)})
+    return result
+
+
 def _limit_label(status: int) -> str:
     return "rate limit (429)" if status == 429 else "token limit (413)"
 
@@ -1430,7 +1512,14 @@ class JarvisBrain:
         model_index = 0
         while True:
             model = chain[model_index]
-            body = with_browser_search({**json_body, "model": model}, model)
+            gemini_json = json_body
+            if isinstance(json_body.get("messages"), list):
+                # A turn that fell back to Gemini after Groq already ran tool calls still carries
+                # OpenAI-style tool_calls / tool messages. Gemini's OpenAI-compatible endpoint
+                # rejects those without its own thought_signature, so fold them into plain text.
+                # The caller's (Groq) payload is never mutated.
+                gemini_json = {**json_body, "messages": _gemini_plain_tool_history(json_body["messages"])}
+            body = with_browser_search({**gemini_json, "model": model}, model)
             rate_limited = False
             limit_status = 0
             invalid_tool_call = False
